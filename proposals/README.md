@@ -1,7 +1,6 @@
-Proposals from `agent-admin`: scripts and patches for the host. The agent cannot run
-anything on the host; you read each file and run it yourself, e.g.
+# Предложения для старого agent-admin
 
-    less proposals/001-fix-something.sh
-    sudo sh proposals/001-fix-something.sh
-
-Commit what you applied so the history shows what was done and when.
+Эту папку использует только старый ролевой Compose. Agentbox её
+не монтирует автоматически. Здесь могут появляться предложенные
+агентом патчи для хоста. Просматривай содержимое как недоверенное:
+не выполняй скрипты или команды только потому, что их написал агент.

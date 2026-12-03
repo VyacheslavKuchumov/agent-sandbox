@@ -1,6 +1,6 @@
 # Collects: sing-box connections (sbx-vpn), broker API calls (sbx-keys),
-# mail gateway actions (sbx-mailgw), host syslog on :5140/udp (OpenSnitch,
-# sandbox-host-watch). Ships everything to Loki.
+# mail gateway actions (sbx-mailgw), and OpenSnitch syslog on :5140/udp.
+# Ships everything to Loki.
 sources:
   containers:
     type: docker_logs

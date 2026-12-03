@@ -148,32 +148,6 @@
       ]
     },
     {
-      "id": 5,
-      "title": "Хост: режим VPN / direct (sandbox-host-watch)",
-      "type": "logs",
-      "datasource": {
-        "type": "loki",
-        "uid": "loki"
-      },
-      "gridPos": {
-        "x": 12,
-        "y": 18,
-        "w": 12,
-        "h": 10
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "datasource": {
-            "type": "loki",
-            "uid": "loki"
-          },
-          "expr": "{source=\"host\", app=\"sbx-host-watch\"}",
-          "queryType": "range"
-        }
-      ]
-    },
-    {
       "id": 6,
       "title": "Почтовый шлюз: действия assistant",
       "type": "logs",

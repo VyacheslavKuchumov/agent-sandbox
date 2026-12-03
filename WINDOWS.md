@@ -1,11 +1,25 @@
-# Deploying agent-sandbox on Windows (instructions for an AI agent)
+# Windows: запуск через WSL 2
 
-You are an AI agent asked to deploy this repository on a Windows machine. Read
-`ARCHITECTURE.md` and `LIMITATIONS.md` first. The system was built and tested on
-Arch Linux. On Windows it runs **inside WSL2 with Docker Engine installed in the
-WSL distro**. Follow the steps in order and verify each one. Never weaken an
-isolation property to make something "work". If a step fails, stop and report it.
+## Agentbox
 
+1. Установи [WSL 2](https://learn.microsoft.com/windows/wsl/install) и Linux-дистрибутив.
+2. Внутри WSL нужны Python 3.11+, Docker Engine 28+ и Compose v2.
+   Можно использовать Docker Desktop с
+   [интеграцией WSL](https://docs.docker.com/desktop/features/wsl/) или
+   локальный Docker Engine внутри дистрибутива.
+3. Репозиторий, проекты и приватный VLESS-файл держи в Linux-файловой
+   системе, не под `/mnt/c`. Из терминала WSL проверь `docker info`,
+   затем следуй [README](README.md).
+4. Herdr запускай в том же дистрибутиве. В панели Herdr выполняй
+   `bin/agentbox run codex`, `bin/agentbox run agy` или `bin/agentbox run omp`.
+
+VPN доступен только контейнерам агентов. Для этого не надо менять
+системный VPN, прокси Windows, браузер или маршруты WSL.
+
+## Legacy appendix: role-based Compose
+
+The original role-based stack has different mount and monitoring behavior.
+The notes below are for that stack only; don't apply them to Agentbox.
 ## 0. Decide the runtime (do not skip)
 
 | Option | Use it? | Why |
@@ -109,8 +123,6 @@ Install herdr's Linux build **inside WSL** and use it from Windows Terminal.
 
 | Feature | On Windows | What to do |
 |---|---|---|
-| Host full-tunnel VPN via NetworkManager (`bin/sandbox host-vpn`) | ❌ no NetworkManager. A WireGuard-for-Windows tunnel would also capture WSL's own traffic, including the `vpn` container's VLESS connection, and loop | Do not set up a full tunnel. Use the browser proxy: PAC `host/proxy.pac` → `127.0.0.1:7891` (TCP localhost forwarding works). Tell the user that only proxy-aware apps go through the VPN |
-| `sandbox-host-watch` | ❌ not needed without the NM profile | skip |
 | OpenSnitch (host app firewall) | ❌ Linux only | Suggest a Windows per-app firewall/monitor (e.g. Portmaster, simplewall). It is not wired into Grafana. Say so in your report |
 | agent-admin | ⚠️ observes the **WSL distro**, not Windows | Make sure the user knows. Never mount Windows system paths into it |
 | Kill switch for agents | ✅ unchanged (it lives inside Docker networks) | `bin/sandbox test` proves it |

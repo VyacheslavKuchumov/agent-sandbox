@@ -1,12 +1,38 @@
-# Agent Sandbox — архитектура
+# Agent Sandbox: архитектура
+
+## Agentbox (рекомендуемый запуск)
+
+```text
+Herdr / терминал на хосте → bin/agentbox → Docker: один образ, один из omp / agy / codex
+                                         └─ внутренний bridge → sing-box → VLESS-сервер
+```
+
+- TOML задаёт явные монтирования `ro` / `rw`, отдельный HOME и сеть. Без конфига
+  папки хоста и сеть отключены.
+- В режиме `vpn` у агента нет внешнего шлюза: HTTP/SOCKS передаётся только на
+  фиксированный IP прокси во внутренней сети Docker. `nftables` в отдельном
+  VPN-контейнере запрещает форвардинг и разрешает исходящее соединение только
+  к настроенному VLESS-серверу. Неудачный старт firewall блокирует запуск прокси.
+- По умолчанию разрешены точные хосты Codex, Antigravity и OpenRouter плюс
+  `allow_domains`. `web = "all"` расширяет веб-доступ, но не отключает VPN.
+- VLESS-ключ читает только шлюз. Логины в AI-сервисы хранят сами CLI, а не
+  старый брокер. Сокеты Herdr и Docker агенту не передаются.
+- Системные маршруты, браузер и Herdr не подключаются к VPN песочницы.
+
+См. [пошаговый запуск](README.md) и [ограничения](LIMITATIONS.md).
+
+## Legacy: отдельный ролевой Compose
+
+Всё ниже описывает старые `bin/agent` и `bin/sandbox`. К `bin/agentbox`
+это не относится. Старая сеть также больше не экспортирует VPN для хоста.
 
 Цель: AI-агенты (Claude Code, Codex) не запускаются на хосте напрямую. Каждый работает
 в Docker-контейнере с явно заданным уровнем прав. Весь их интернет идёт только через
 VLESS-VPN с kill switch. **Секретов (токенов, ключей) внутри агентов нет вообще.**
 Управление агентами идёт через herdr на хосте.
 
-Статус: ✅ всё из §9 реализовано: агенты coder, infra, admin, web, assistant, cad, брокер (Claude и Codex по
-подписке), шлюзы mailgw и drivegw, мониторинг, подключение хоста. `bin/sandbox test` проходит.
+В старом стеке остались: агенты coder, infra, admin, web, assistant, cad, брокер (Claude и Codex по
+подписке), шлюзы mailgw и drivegw, мониторинг. `bin/sandbox test` проходит.
 Сквозная проверка с реальным VLESS-ключом, логинами и Google ещё не делалась.
 Развёртывание на Windows/WSL: [WINDOWS.md](WINDOWS.md). Известные ограничения — в [LIMITATIONS.md](LIMITATIONS.md).
 
@@ -277,21 +303,16 @@ bin/agent shell coder      # обычный shell внутри
 
 ---
 
-## 6. Хост через этот же VPN + мониторинг
+## 6. Мониторинг старого стека
 
-### Подключение хоста (без kill switch)
-- **Прокси:** вход `127.0.0.1:7891`, браузер через PAC `PROXY 127.0.0.1:7891; DIRECT`.
-- **Весь компьютер:** WireGuard-вход в sing-box (`10.99.0.0/24`) + профиль NetworkManager.
-  Исключения против петли: `VLESS_IP`, сети Docker, LAN.
-  Watcher `sandbox-host-watch` (systemd user unit) при сбое VPN выполняет `nmcli con down`
-  (хост идёт напрямую), а после восстановления `up`.
-- На агентов это не влияет: у них прямого маршрута нет.
+VPN в этом стеке не переключает маршруты хоста и не публикует браузерный
+прокси. Мониторинг системы через OpenSnitch от него не зависит.
 
 ### Кто видит что
 | | sing-box (`vpn`) | OpenSnitch (хост) | брокер `keys` | `mailgw` |
 |---|---|---|---|---|
-| Чей трафик | агенты + хост через VPN | процессы хоста, всегда | API-вызовы агентов | действия assistant |
-| Что знает | домен, вход (агент/хост), объём | **программа**, домен, IP | агент, сервис, путь, метод | инструмент, письмо или событие, одобрения |
+| Чей трафик | только контейнеры агентов | процессы хоста, всегда | API-вызовы агентов | действия assistant |
+| Что знает | домен, вход агента, объём | **программа**, домен, IP | агент, сервис, путь, метод | инструмент, письмо или событие, одобрения |
 
 OpenSnitch работает в режиме мониторинга: `DefaultAction: allow`, без всплывающих окон.
 Правила лежат в `host/opensnitch/` в git.
@@ -301,11 +322,10 @@ OpenSnitch работает в режиме мониторинга: `DefaultActi
 OpenSnitch ─┐
 sing-box ───┤
 keys ───────┼──▶ Vector ──▶ Loki ──▶ Grafana  http://127.0.0.1:3300
-mailgw ─────┤
-host-watch ─┘
+mailgw ─────┘
 ```
-Дашборд «Запросы»: хост по программам, каждый агент по доменам, режим VPN/direct
-во времени, поиск по домену по всем источникам. zashboard остаётся для живого просмотра.
+Дашборд «Запросы»: хост по программам, каждый агент по доменам,
+поиск по домену по всем источникам. zashboard остаётся для живого просмотра.
 
 ---
 
@@ -317,17 +337,17 @@ agent-sandbox/
 ├── compose.yaml              # все сервисы; агенты и мониторинг в профилях
 ├── .env                      # пути и gid хоста (bin/sandbox init обновляет gid)
 ├── secrets/                  # НЕ в git, chmod 600: vless.url, dashboard_secret,
-│                             #   grafana_admin_password, host-wg.json, google-client.json,
+│                             #   grafana_admin_password, google-client.json,
 │                             #   keys/<agent>/{anthropic,github,google*.json}, keys/codex-auth.json, keys/ca
 ├── vpn/                      # sing-box + nftables kill switch + zashboard
 ├── keys/                     # брокер секретов (mitmproxy addon, codexauth, policy.json)
 ├── mailgw/                   # шлюзы: mailgw (Gmail/Calendar) и drivegw (Drive), MCP
 ├── agents/base|admin|web|assistant|cad|opencode/
 ├── monitor/                  # vector, loki, grafana (+ дашборд «Запросы»)
-├── host/                     # proxy.pac, nm/ (WG-профиль), systemd/ (watcher), opensnitch/
+├── host/                     # opensnitch/ (необязательный мониторинг)
 ├── proposals/                # предложения agent-admin
 ├── web-outbox/               # отчёты agent-web (недоверенные)
-├── bin/sandbox bin/agent bin/host-watch bin/versions.py
+├── bin/sandbox bin/agent bin/versions.py
 └── tests/                    # killswitch.sh, routing.sh, broker.sh, mailgw.sh (+ *_test.py)
 ```
 
@@ -354,7 +374,7 @@ agent-sandbox/
 5. ✅ agent-admin (read-only хост + `proposals/`).
 6. ⏳ Удаление claude/codex с хоста: делаешь ты после проверки логинов.
 7. ✅ agent-assistant + mailgw + очередь одобрения (CLI).
-8. ✅ Хост через VPN (PAC + WG/NM + watcher): файлы готовы, ставишь ты (USAGE.md).
+8. VPN предназначен для контейнеров, без режима подключения хоста.
 9. ✅ Мониторинг (Vector/Loki/Grafana). OpenSnitch: установщик готов, ставишь ты.
 10. ✅ agent-web, ✅ agent-cad + drivegw, ✅ agent-opencode.
 11. *(Позже)* ограничения: sing-box по агентам, OpenSnitch по программам хоста.
