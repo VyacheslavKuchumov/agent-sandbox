@@ -4,3 +4,6 @@ agents/base/sbx-ca.crt
 web-outbox/*
 !web-outbox/README.md
 REPORT*.md
+
+# Local trusted configuration for the single-image launcher
+/agentbox.toml
