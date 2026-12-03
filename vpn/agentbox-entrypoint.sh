@@ -3,7 +3,7 @@ set -eu
 
 RUN_DIR=/run/sing-box
 APP_USER="${AGENTBOX_UID}:${AGENTBOX_GID}"
-PROXY_IP=10.89.253.2
+PROXY_IP=${AGENTBOX_PROXY_IP:-10.89.253.2}
 PROXY_PORT=7890
 
 # Bootstrap resolves only the configured VLESS endpoint, before opening a listener.

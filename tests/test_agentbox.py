@@ -144,9 +144,7 @@ class LauncherTests(unittest.TestCase):
     def test_vpn_generator_has_no_direct_or_dns_fallback(self):
         src = LAUNCHER.parent.parent / "vpn/gen-config.py"
         with patch.dict(os.environ, {"RUN_DIR": str(self.root / "run"),
-                                     "DISABLE_DASHBOARD": "1",
-                                     "AGENTBOX_PROXY_ONLY": "1",
-                                     "AGENT_INBOUNDS": "agentbox=10.89.253.2",
+                                     "AGENTBOX_PROXY_IP": "10.89.253.2",
                                      "WEB_ONLY_PORTS": "agentbox",
                                      "AGENTBOX_DOMAIN_ALLOW": "api.openai.com,example.test,*.wild.test"}):
             build = runpy.run_path(str(src))["main"]
