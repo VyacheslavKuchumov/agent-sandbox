@@ -1,7 +1,10 @@
 # Copy to ~/.config/agent-sandbox/agentbox.toml (outside writable projects).
-network = "off"           # off = Docker network none; online = ordinary outbound network
-persist_home = false     # true = independent persistent HOME for each CLI and config path
-# workdir = "project"    # defaults to /workspace; mount names appear as /workspace/<name>
+network = "off"           # off = no network; vpn = VLESS only, no direct fallback
+web = "restricted"        # restricted = provider hosts + allow_domains; all = any web via VPN
+allow_domains = []        # exact names, e.g. ["github.com", "registry.npmjs.org"]
+# vless_file = "~/.config/agent-sandbox/vless.url"  # chmod 600; default: secrets/vless.url in this repo
+persist_home = false      # true = independent persistent HOME for each CLI and config path
+# workdir = "project"     # defaults to /workspace; mount names appear as /workspace/<name>
 
 # [[mounts]]
 # name = "project"

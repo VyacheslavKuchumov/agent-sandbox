@@ -1,0 +1,59 @@
+name: agentbox-vpn
+
+services:
+  vpn:
+    build:
+      context: ../vpn
+      dockerfile: Dockerfile.agentbox
+    image: agent-sandbox-vpn:local
+    restart: unless-stopped
+    labels:
+      io.agentbox.policy: "${AGENTBOX_POLICY:?use bin/agentbox vpn up}"
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN, SETUID, SETGID]
+    security_opt: [no-new-privileges:true]
+    sysctls:
+      net.ipv6.conf.all.disable_ipv6: 1
+      net.ipv4.ip_forward: 0
+    environment:
+      AGENTBOX_UID: "${AGENTBOX_UID:?use bin/agentbox vpn up}"
+      AGENTBOX_GID: "${AGENTBOX_GID:?use bin/agentbox vpn up}"
+      AGENT_INBOUNDS: "agentbox=10.89.253.2"
+      DISABLE_DASHBOARD: "1"
+      AGENTBOX_PROXY_ONLY: "1"
+      WEB_ONLY_PORTS: "agentbox"
+      AGENTBOX_DOMAIN_ALLOW: "${AGENTBOX_DOMAIN_ALLOW:-}"
+    secrets: [vless_url]
+    tmpfs:
+      - "/run/sing-box:uid=${AGENTBOX_UID},gid=${AGENTBOX_GID},mode=0700,size=8m"
+      - /tmp:size=8m
+    networks:
+      egress: {}
+      agents:
+        ipv4_address: 10.89.253.2
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import socket; socket.create_connection(('127.0.0.1', 7890), 2).close()"]
+      interval: 15s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+
+networks:
+  egress:
+    enable_ipv6: false
+  agents:
+    name: agentbox-vpn-agents
+    driver: bridge
+    internal: true
+    enable_ipv6: false
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+    labels:
+      io.agentbox.vpn: "1"
+    ipam:
+      config: [{subnet: 10.89.253.0/24}]
+
+secrets:
+  vless_url:
+    file: "${AGENTBOX_VLESS_FILE:?set vless_file in agentbox.toml}"
