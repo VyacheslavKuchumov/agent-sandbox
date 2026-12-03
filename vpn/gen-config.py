@@ -143,6 +143,10 @@ def only_for(inbounds, allowed):
 
 def restriction_rules():
     rules = []
+    # Agentbox uses the explicit CONNECT/SOCKS hostname, not a sniffed TLS SNI.
+    agentbox = os.environ.get("AGENTBOX_DOMAIN_ALLOW", "")
+    if agentbox:
+        rules.append(only_for(["in-agentbox"], {"domain": agentbox.split(",")}))
     # WEB_ONLY_PORTS=web → in-web may only reach ports 80/443.
     tags = [f"in-{n}" for n in filter(None, os.environ.get("WEB_ONLY_PORTS", "").split(","))]
     if tags:
@@ -175,7 +179,8 @@ def host_endpoints():
 
 def main():
     outbound, server_ip, server_port = vless_outbound(read_secret("vless_url"))
-    dash_secret = read_secret("dashboard_secret")
+    dashboard = os.environ.get("DISABLE_DASHBOARD") != "1"
+    proxy_only = os.environ.get("AGENTBOX_PROXY_ONLY") == "1"
 
     inbounds = [{"type": "mixed", "tag": "in-local", "listen": "127.0.0.1", "listen_port": PROXY_PORT}]
     for item in filter(None, os.environ.get("AGENT_INBOUNDS", "").split(",")):
@@ -200,21 +205,22 @@ def main():
         **({"endpoints": endpoints} if endpoints else {}),
         "outbounds": [outbound],
         "route": {
-            "rules": [
+            "rules": ([{"ip_version": 6, "action": "reject"}, *restriction_rules()]
+                      if proxy_only else [
                 {"action": "sniff"},
                 {"protocol": "dns", "action": "hijack-dns"},
                 {"ip_version": 6, "action": "reject"},
                 *restriction_rules(),
-            ],
+            ]),
             "final": "proxy",
         },
-        "experimental": {
+        **({"experimental": {
             "clash_api": {
                 "external_controller": os.environ.get("CONTROLLER", "0.0.0.0:9090"),
                 "external_ui": "/opt/zashboard",
-                "secret": dash_secret,
+                "secret": read_secret("dashboard_secret"),
             }
-        },
+        }} if dashboard else {}),
     }
 
     os.makedirs(RUN_DIR, exist_ok=True)

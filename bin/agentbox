@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -13,6 +14,23 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 TOOLS = {"omp": "omp", "agy": "agy-session", "antigravity": "agy-session", "codex": "codex"}
+VPN_NETWORK = "agentbox-vpn-agents"
+VPN_PROXY = "10.89.253.2:7890"
+VPN_SUBNET = "10.89.253.0/24"
+VPN_DRIVER_OPT = "com.docker.network.bridge.gateway_mode_ipv4"
+CONFIG_KEYS = {"network", "persist_home", "workdir", "mounts", "vless_file",
+               "web", "allow_domains"}
+PROVIDER_DOMAINS = (
+    "api.openai.com", "auth.openai.com", "chatgpt.com", "ab.chatgpt.com",
+    "openrouter.ai",
+    "antigravity.google", "accounts.google.com", "oauth2.googleapis.com",
+    "antigravity.googleapis.com", "cloudcode-pa.googleapis.com",
+    "daily-cloudcode-pa.googleapis.com", "generativelanguage.googleapis.com",
+    "executiongenerativelanguage.googleapis.com", "openidconnect.googleapis.com",
+    "cloudaicompanion.googleapis.com", "aiplatform.googleapis.com",
+)
+DOMAIN = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+"
+                    r"(?:[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?)")
 DOCKER_PROXY_VARS = ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "FTP_PROXY")
 PROTECTED = ("/dev", "/etc", "/proc", "/sys", "/run", "/var/run", "/var/lib/docker",
              "/var/lib/containers", "/root")
@@ -58,14 +76,27 @@ def validate_mount(path: Path, config: Path, writable: bool) -> None:
         fail(f"mount is not an existing directory: {path}")
 
 
-def read_config(path: Path) -> tuple[str, bool, list[tuple[str, Path, str]], str | None]:
+def read_config(path: Path) -> tuple[str, bool, list[tuple[str, Path, str]], str | None, Path, tuple[str, ...]]:
     raw = tomllib.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
-    if set(raw) - {"network", "persist_home", "workdir", "mounts"}:
-        fail("unknown config keys: " + ", ".join(sorted(set(raw) -
-             {"network", "persist_home", "workdir", "mounts"})))
+    if set(raw) - CONFIG_KEYS:
+        fail("unknown config keys: " + ", ".join(sorted(set(raw) - CONFIG_KEYS)))
     network = raw.get("network", "off")
-    if network != "off":
-        fail("network must be 'off'; this version has no network access")
+    if network not in ("off", "vpn"):
+        fail("network must be 'off' or 'vpn'; there is no direct network mode")
+    web = raw.get("web", "restricted")
+    if web not in ("restricted", "all"):
+        fail("web must be 'restricted' or 'all'")
+    extras = raw.get("allow_domains", [])
+    if not isinstance(extras, list) or not all(isinstance(d, str) and DOMAIN.fullmatch(d)
+                                                for d in extras):
+        fail("allow_domains must be a list of lowercase domain names without URL or wildcard")
+    domains = tuple(sorted(set(PROVIDER_DOMAINS) | set(extras))) if web == "restricted" else ()
+    raw_vless = raw.get("vless_file", str(ROOT / "secrets/vless.url"))
+    if not isinstance(raw_vless, str) or not raw_vless:
+        fail("vless_file must be a non-empty path string")
+    vless_file = (path.parent / Path(raw_vless).expanduser()).resolve()
+    if vless_file == path:
+        fail("store the VLESS URL in a separate private file")
     persist = raw.get("persist_home", False)
     if type(persist) is not bool:
         fail("persist_home must be true or false")
@@ -83,6 +114,8 @@ def read_config(path: Path) -> tuple[str, bool, list[tuple[str, Path, str]], str
             fail("mount path must be a non-empty string and mode must be 'ro' or 'rw'")
         resolved = (path.parent / Path(source).expanduser()).resolve(strict=True)
         validate_mount(resolved, path, mode == "rw")
+        if (network == "vpn" or vless_file.exists()) and is_below(vless_file, resolved):
+            fail("the selected VLESS secret must not be visible in an agent mount")
         seen.add(name)
         result.append((name, resolved, mode))
     for _, readonly, mode in result:
@@ -93,7 +126,7 @@ def read_config(path: Path) -> tuple[str, bool, list[tuple[str, Path, str]], str
     workdir = raw.get("workdir")
     if workdir is not None and (not isinstance(workdir, str) or workdir not in seen):
         fail("workdir must name a configured mount")
-    return network, persist, result, workdir
+    return network, persist, result, workdir, vless_file, domains
 
 
 def bind(source: Path, destination: str, mode: str) -> str:
@@ -101,21 +134,85 @@ def bind(source: Path, destination: str, mode: str) -> str:
     return fields + (",readonly" if mode == "ro" else "")
 
 
+def policy_digest(domains: tuple[str, ...], secret: Path) -> str:
+    return hashlib.sha256(os.fsencode(secret) + b"\0" + "\n".join(domains).encode()).hexdigest()
+
+
+def verify_vpn_network(domains: tuple[str, ...], secret: Path) -> None:
+    result = subprocess.run(["docker", "network", "inspect", VPN_NETWORK],
+                            capture_output=True, text=True, check=False)
+    if result.returncode:
+        fail("VPN network not available; run 'bin/agentbox vpn up' first")
+    try:
+        nets = json.loads(result.stdout)
+        n = nets[0]
+        safe = (len(nets) == 1 and n.get("Driver") == "bridge"
+                and n.get("Internal") is True
+                and n.get("EnableIPv6") is False
+                and (n.get("Labels") or {}).get("io.agentbox.vpn") == "1"
+                and (n.get("Options") or {}).get(VPN_DRIVER_OPT) == "isolated"
+                and [c.get("Subnet") for c in n["IPAM"]["Config"]] == [VPN_SUBNET])
+    except (ValueError, KeyError, TypeError, IndexError, AttributeError):
+        safe = False
+    if not safe:
+        fail("VPN network does not match the isolated configuration; refusing to run")
+    gateway_ids = [cid for cid, endpoint in (n.get("Containers") or {}).items()
+                   if endpoint.get("IPv4Address") == VPN_PROXY.split(":")[0] + "/24"]
+    if len(gateway_ids) != 1:
+        fail("VPN gateway is stopped; run 'bin/agentbox vpn up' first")
+    result = subprocess.run(["docker", "inspect", "--type", "container", gateway_ids[0]],
+                            capture_output=True, text=True, check=False)
+    try:
+        g = json.loads(result.stdout)[0] if result.returncode == 0 else {}
+        labels = g["Config"]["Labels"]
+        current = (labels.get("com.docker.compose.project") == "agentbox-vpn"
+                   and labels.get("com.docker.compose.service") == "vpn"
+                   and labels.get("io.agentbox.policy") == policy_digest(domains, secret)
+                   and g["State"]["Running"] is True)
+    except (ValueError, KeyError, TypeError, IndexError, AttributeError):
+        current = False
+    if not current:
+        fail("VPN gateway has a different web policy or is stopped; run 'bin/agentbox vpn up'")
+
+
+def vpn_command(config: Path, action: str) -> tuple[list[str], dict[str, str]]:
+    _, _, _, _, secret, domains = read_config(config)
+    uid, gid = os.getuid(), os.getgid()
+    if uid == 0:
+        fail("run agentbox as your regular user, without sudo")
+    if action == "up" and (not secret.is_file() or secret.stat().st_mode & 0o077):
+        fail("vless_file must be an existing private file (chmod 600)")
+    env = os.environ | {"AGENTBOX_VLESS_FILE": str(secret), "AGENTBOX_UID": str(uid),
+                        "AGENTBOX_GID": str(gid), "AGENTBOX_POLICY": policy_digest(domains, secret),
+                        "AGENTBOX_DOMAIN_ALLOW": ",".join(domains)}
+    cmd = ["docker", "compose", "--file", str(ROOT / "agentbox/compose.vpn.yaml")]
+    actions = {"up": ["up", "--detach", "--build", "--force-recreate", "--wait", "--wait-timeout", "90"],
+               "status": ["ps", "vpn"], "stop": ["stop", "vpn"], "down": ["down"]}
+    return cmd + actions[action], env
+
+
 def run_command(config: Path, tool: str, args: list[str]) -> list[str]:
-    _, persist, mounts, workdir = read_config(config)
+    net, persist, mounts, workdir, secret, domains = read_config(config)
+    if net == "vpn":
+        verify_vpn_network(domains, secret)
     uid, gid = os.getuid(), os.getgid()
     if uid == 0:
         fail("run agentbox as your regular user, without sudo")
     cmd = ["docker", "run", "--rm", "--init", "--interactive", "--read-only",
            "--cap-drop=ALL", "--security-opt=no-new-privileges", "--pids-limit=512",
-           "--user", f"{uid}:{gid}", "--network", "none",
+           "--user", f"{uid}:{gid}", "--network", VPN_NETWORK if net == "vpn" else "none",
            "--tmpfs", "/tmp:rw,nosuid,nodev,mode=1777",
            "--workdir", f"/workspace/{workdir}" if workdir else "/workspace"]
     if sys.stdin.isatty() and sys.stdout.isatty():
         cmd.extend(["--tty", "--env", f"TERM={os.environ.get('TERM') or 'xterm-256color'}"])
-    # Do not let Docker CLI proxy defaults inject a host proxy into the sandbox.
+    # Use a fixed proxy IP. Do not copy Docker host proxy settings or allow
+    # fallback to host DNS if a program resolves a name outside the proxy.
+    if net == "vpn":
+        cmd.extend(["--dns", "127.0.0.1", "--env", "NODE_USE_ENV_PROXY=1"])
     for key in DOCKER_PROXY_VARS:
-        cmd.extend(["--env", f"{key}=", "--env", f"{key.lower()}="])
+        address = (("socks5h://" if key == "ALL_PROXY" else "http://") + VPN_PROXY
+                   if net == "vpn" and key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY") else "")
+        cmd.extend(["--env", f"{key}={address}", "--env", f"{key.lower()}={address}"])
     if persist:
         profile = hashlib.sha256(os.fsencode(config)).hexdigest()[:20]
         home = state_root() / profile / TOOLS[tool]
@@ -143,11 +240,14 @@ def main() -> int:
     b = sub.add_parser("build", help="build the shared image")
     b.add_argument("--codex-version")
     b.add_argument("--omp-ref")
+    v = sub.add_parser("vpn", help="manage the dedicated VPN gateway")
+    v.add_argument("vpn_action", choices=("up", "status", "stop", "down"))
     r = sub.add_parser("run", help="run a CLI; trailing arguments go to that CLI")
     r.add_argument("tool", choices=TOOLS)
     r.add_argument("args", nargs=argparse.REMAINDER)
     options = parser.parse_args()
     try:
+        env = os.environ.copy()
         if options.action == "build":
             if os.getuid() == 0:
                 fail("run agentbox as your regular user, without sudo")
@@ -165,9 +265,12 @@ def main() -> int:
             config = Path(local_config or default).expanduser().resolve()
             if local_config and not config.is_file():
                 fail(f"config file does not exist: {config}")
-            args = options.args[1:] if options.args[:1] == ["--"] else options.args
-            cmd = run_command(config, options.tool, args)
-        return subprocess.call(cmd)
+            if options.action == "vpn":
+                cmd, env = vpn_command(config, options.vpn_action)
+            else:
+                args = options.args[1:] if options.args[:1] == ["--"] else options.args
+                cmd = run_command(config, options.tool, args)
+        os.execvpe(cmd[0], cmd, env)
     except FileNotFoundError as e:
         print(f"agentbox: {e}; install Docker or check your config paths", file=sys.stderr)
     except (ValueError, OSError, RuntimeError) as e:
