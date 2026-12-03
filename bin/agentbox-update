@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+"""Refresh the shared Agentbox CLI image and optionally show Orca's update route."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import runpy
+import subprocess
+import sys
+import urllib.request
+import uuid
+
+ROOT = Path(__file__).resolve().parents[1]
+CODEX_LATEST = "https://registry.npmjs.org/@openai%2fcodex/latest"
+ORCA_DOCS = "https://orca.dev/docs/install#updates"
+ORCA_RELEASES = "https://github.com/stablyai/orca/releases/latest"
+STABLE = re.compile(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)")
+MAX_METADATA = 128 * 1024
+
+
+def stable_version(value: object) -> str:
+    if not isinstance(value, str) or len(value) > 40 or not STABLE.fullmatch(value):
+        raise ValueError("Codex version must be a stable X.Y.Z release")
+    return value
+
+
+def latest_codex() -> str:
+    request = urllib.request.Request(CODEX_LATEST, headers={"Accept": "application/json"})
+    with urllib.request.urlopen(request, timeout=15) as response:
+        payload = response.read(MAX_METADATA + 1)
+    if len(payload) > MAX_METADATA:
+        raise ValueError("npm returned oversized Codex metadata")
+    metadata = json.loads(payload)
+    if not isinstance(metadata, dict) or metadata.get("name") != "@openai/codex":
+        raise ValueError("npm did not return metadata for @openai/codex")
+    return stable_version(metadata.get("version"))
+
+
+def is_wsl() -> bool:
+    release = platform.release().casefold()
+    return bool(os.environ.get("WSL_DISTRO_NAME") or os.environ.get("WSL_INTEROP")
+                or "microsoft" in release or "wsl" in release)
+
+
+def orca_route(system: str, wsl: bool) -> str:
+    if system == "Windows" or (system == "Linux" and wsl):
+        route = ("On the Windows desktop, open Orca → Help → Check for Updates. "
+                 "The agentbox updater does not run a Windows installer from WSL.")
+    elif system == "Linux":
+        route = ("Open Orca → Help → Check for Updates. The AppImage updates in Orca. "
+                 "For .deb/.rpm, quit Orca and use the exact package-manager command "
+                 "shown by Orca's update notice. The Linux CLI is orca-ide; "
+                 "the command named orca may be the GNOME screen reader.")
+    elif system == "Darwin":
+        route = ("Open the Orca app menu → Check for Updates. "
+                 "If Orca was installed through its official Homebrew cask, "
+                 "the documented command is: brew upgrade --cask orca")
+    else:
+        route = "Use Orca's official desktop update instructions for your platform."
+    return (f"{route}\nOfficial instructions: {ORCA_DOCS}\nStable releases: {ORCA_RELEASES}"
+            "\nNo Orca installation or desktop settings were changed.")
+
+
+def refresh_image(version: str) -> None:
+    uid, gid = os.getuid(), os.getgid()
+    if uid == 0:
+        raise ValueError("run as your regular user, without sudo")
+    launcher = runpy.run_path(str(ROOT / "bin/agentbox"))
+    target = launcher["image"]()
+    # Do not let a failed build or a failed tag operation change the active tag.
+    stage = f"{target.split(':')[0]}:update-{uid}-{uuid.uuid4().hex[:12]}"
+    build = ["docker", "build", "--pull", "--no-cache", "--tag", stage,
+             "--build-arg", f"AGENT_UID={uid}", "--build-arg", f"AGENT_GID={gid}",
+             "--build-arg", f"CODEX_VERSION={version}", str(ROOT / "agentbox")]
+    print(f"Building {target} with Codex {version}, current OMP and Antigravity CLI…", flush=True)
+    subprocess.run(build, check=True)
+    try:
+        # The Dockerfile already runs all three --version smoke checks.
+        subprocess.run(["docker", "image", "tag", stage, target], check=True)
+    finally:
+        try:
+            cleanup = subprocess.run(["docker", "image", "rm", stage], capture_output=True,
+                                     check=False)
+            if cleanup.returncode:
+                print(f"Could not remove temporary image tag: {stage}", file=sys.stderr)
+        except OSError:
+            print(f"Could not remove temporary image tag: {stage}", file=sys.stderr)
+    print(f"Updated {target}. New sessions use it; running containers, credentials, "
+          "configuration and VPN are unchanged.")
+
+
+def refresh_vpn() -> None:
+    context = ROOT / "vpn"
+    subprocess.run(["docker", "build", "--pull", "--no-cache",
+                    "--file", str(context / "Dockerfile.agentbox"),
+                    "--tag", "agent-sandbox-vpn:local", str(context)], check=True)
+    print("Rebuilt the VPN image at the version pinned in the checkout. "
+          "The running VPN is unchanged; run bin/agentbox vpn up to use it.")
+
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    orca = parser.add_mutually_exclusive_group()
+    orca.add_argument("--orca", action="store_true", help="also print the official Orca update steps")
+    orca.add_argument("--orca-only", action="store_true",
+                      help="show the official Orca update steps without rebuilding")
+    parser.add_argument("--vpn", action="store_true", help="also rebuild the pinned VPN image without restarting it")
+    parser.add_argument("--codex-version", metavar="X.Y.Z",
+                        help="use a specific stable Codex release instead of npm's latest tag")
+    args = parser.parse_args(argv)
+    if args.orca_only and (args.codex_version is not None or args.vpn):
+        parser.error("--codex-version and --vpn cannot be used with --orca-only")
+    system = platform.system()
+    if args.orca_only:
+        print(orca_route(system, is_wsl()))
+        return 0
+    code = 0
+    try:
+        if system != "Linux":
+            raise ValueError("run the Agentbox image update on Linux or inside WSL 2")
+        if os.getuid() == 0:
+            raise ValueError("run as your regular user, without sudo")
+        refresh_image(stable_version(args.codex_version) if args.codex_version is not None
+                      else latest_codex())
+    except subprocess.CalledProcessError:
+        print("agentbox-update: Docker update failed; the previous image tag is unchanged.",
+              file=sys.stderr)
+        code = 1
+    except (OSError, ValueError, RuntimeError) as error:
+        print(f"agentbox-update: {error}", file=sys.stderr)
+        code = 1
+    if args.vpn and code == 0:
+        try:
+            refresh_vpn()
+        except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
+            print(f"agentbox-update: agent image updated, VPN rebuild failed: {error}",
+                  file=sys.stderr)
+            code = 1
+    if args.orca:
+        print(orca_route(system, is_wsl()))
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())
