@@ -10,6 +10,11 @@ services:
     labels:
       io.agentbox.policy: "${AGENTBOX_POLICY:?use bin/agentbox vpn up}"
     read_only: true
+    logging:
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "3"
     cap_drop: [ALL]
     cap_add: [NET_ADMIN, SETUID, SETGID]
     security_opt: [no-new-privileges:true]
@@ -22,7 +27,8 @@ services:
       AGENT_INBOUNDS: "agentbox=10.89.253.2"
       DISABLE_DASHBOARD: "1"
       AGENTBOX_PROXY_ONLY: "1"
-      WEB_ONLY_PORTS: "agentbox"
+      LOG_LEVEL: "info"
+      WEB_ONLY_PORTS: "${AGENTBOX_WEB_ONLY_PORTS:-}"
       AGENTBOX_DOMAIN_ALLOW: "${AGENTBOX_DOMAIN_ALLOW:-}"
     secrets: [vless_url]
     tmpfs:
