@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 import os
+import pty
 import runpy
 from unittest.mock import patch
 import subprocess
@@ -23,7 +24,7 @@ class LauncherTests(unittest.TestCase):
         self.project.mkdir()
         self.reference.mkdir()
         fake = self.root / "docker"
-        fake.write_text("#!/usr/bin/env python3\nimport json,os,sys\na=sys.argv[1:]\nif a[:2] == ['network','inspect']:\n print(os.environ.get('TEST_NETWORK','[]'))\nelif a[:3] == ['inspect','--type','container']:\n print(os.environ.get('TEST_GATEWAY','[]'))\nelse:\n print(json.dumps(a))\n")
+        fake.write_text("#!/usr/bin/env python3\nimport json,os,sys\na=sys.argv[1:]\nif os.environ.get('TEST_HERDR_RECORD'):\n with open(os.environ['TEST_HERDR_RECORD'], 'w') as f: json.dump([os.environ.get('HERDR_AGENT'), a], f)\nif a[:2] == ['network','inspect']:\n print(os.environ.get('TEST_NETWORK','[]'))\nelif a[:3] == ['inspect','--type','container']:\n print(os.environ.get('TEST_GATEWAY','[]'))\nelse:\n print(json.dumps(a))\n")
         fake.chmod(0o755)
         self.env = os.environ | {"PATH": f"{self.root}:{os.environ['PATH']}",
                                  "XDG_STATE_HOME": str(self.root / "state")}
@@ -161,6 +162,24 @@ class LauncherTests(unittest.TestCase):
         self.assertIn({"domain": ["api.openai.com", "example.test"], "invert": True},
                       rules[0]["rules"])
         self.assertIn({"port": [80, 443], "invert": True}, rules[1]["rules"])
+
+    def test_herdr_hint_exists_only_on_host_terminal_process(self):
+        record = self.root / "herdr.json"
+        env = self.env | {"TEST_HERDR_RECORD": str(record)}
+        env.pop("HERDR_AGENT", None)
+        master, slave = pty.openpty()
+        try:
+            subprocess.run([str(LAUNCHER), "--config", str(self.config),
+                            "run", "antigravity", "--version"], env=env,
+                           stdin=slave, stdout=slave, stderr=subprocess.PIPE,
+                           check=True, timeout=5)
+        finally:
+            os.close(slave)
+            os.close(master)
+        agent, args = json.loads(record.read_text())
+        self.assertEqual(agent, "agy")
+        self.assertIn("--tty", args)
+        self.assertFalse(any(arg.startswith("HERDR_AGENT") for arg in args))
 
     def test_build_context_excludes_legacy_secrets(self):
         result = self.options("build", "--omp-ref", "v19.4.1")
