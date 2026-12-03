@@ -1,0 +1,4 @@
+FROM ghcr.io/sagernet/sing-box:v1.14.3
+RUN apk add --no-cache ca-certificates curl iproute2 nftables python3 su-exec
+COPY gen-config.py agentbox-entrypoint.sh /opt/vpn/
+ENTRYPOINT ["/opt/vpn/agentbox-entrypoint.sh"]
