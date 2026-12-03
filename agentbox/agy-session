@@ -1,0 +1,13 @@
+#!/bin/sh
+set -eu
+
+if [ "${1:-}" = --inside-session ]; then
+    shift
+    # Keep D-Bus and Secret Service inside the container. Never mount the host bus.
+    # An empty keyring password does not protect tokens at rest; see README.
+    printf '\n' | gnome-keyring-daemon --unlock --components=secrets >/dev/null
+    exec /usr/local/bin/agy "$@"
+fi
+export XDG_RUNTIME_DIR
+XDG_RUNTIME_DIR=$(mktemp -d)
+exec dbus-run-session -- /usr/local/bin/agy-session --inside-session "$@"
