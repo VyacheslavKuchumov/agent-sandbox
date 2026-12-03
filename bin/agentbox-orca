@@ -1,0 +1,61 @@
+#!/usr/bin/env python3
+"""Open a containerized Agentbox CLI in a regular Orca terminal."""
+import argparse
+import platform
+from pathlib import Path
+import shlex
+import shutil
+import subprocess
+import sys
+
+TOOLS = ("codex", "agy", "antigravity", "omp")
+LAUNCHER = Path(__file__).resolve().with_name("agentbox")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path, help="forward a trusted Agentbox TOML")
+    parser.add_argument("--worktree", default="active", help="Orca worktree selector (default: active)")
+    parser.add_argument("--print-command", action="store_true",
+                        help="print a shell command for Orca Terminal or Quick Commands")
+    parser.add_argument("tool", choices=TOOLS)
+    parser.add_argument("agent_args", nargs=argparse.REMAINDER)
+    options = parser.parse_args()
+    launch = [str(LAUNCHER)]
+    if options.config:
+        config = options.config.expanduser().resolve()
+        if not config.is_file():
+            parser.error(f"not a config file: {config}")
+        launch.extend(["--config", str(config)])
+    args = options.agent_args
+    if args[:1] == ["--"]:
+        args = args[1:]
+    launch.extend(["run", options.tool, "--", *args])
+    command = shlex.join(launch)
+    if options.print_command:
+        print(command)
+        return 0
+    # On Linux "orca" outside its own terminal may be the GNOME screen reader.
+    program = "orca-ide" if platform.system() == "Linux" else "orca"
+    orca = shutil.which(program)
+    if not orca:
+        print(f"agentbox-orca: Orca CLI ({program}) is not on PATH. Register it in Orca Settings → "
+              "General → Orca CLI, or paste this in a regular Orca terminal "
+              "(a WSL shell on Windows):", file=sys.stderr)
+        print(command, file=sys.stderr)
+        return 2
+    # A regular terminal deliberately avoids Orca's built-in agent picker,
+    # native agent launcher, or host credential paths.
+    try:
+        return subprocess.run(
+            [orca, "terminal", "create", "--worktree", options.worktree,
+             "--title", f"Agentbox: {options.tool}", "--command", command, "--json"],
+            check=False,
+        ).returncode
+    except OSError as exc:
+        print(f"agentbox-orca: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
