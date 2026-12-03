@@ -1,0 +1,14 @@
+# Copy to ~/.config/agent-sandbox/agentbox.toml (outside writable projects).
+network = "off"           # off = Docker network none; online = ordinary outbound network
+persist_home = false     # true = independent persistent HOME for each CLI and config path
+# workdir = "project"    # defaults to /workspace; mount names appear as /workspace/<name>
+
+# [[mounts]]
+# name = "project"
+# path = "~/Projects/myapp"
+# mode = "rw"
+
+# [[mounts]]
+# name = "reference"
+# path = "~/Documents/project-reference"
+# mode = "ro"

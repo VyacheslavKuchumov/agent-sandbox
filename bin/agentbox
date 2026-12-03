@@ -1,0 +1,179 @@
+#!/usr/bin/env python3
+"""Run a preinstalled coding CLI in a local Docker sandbox."""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tomllib
+
+ROOT = Path(__file__).resolve().parents[1]
+TOOLS = {"omp": "omp", "agy": "agy-session", "antigravity": "agy-session", "codex": "codex"}
+DOCKER_PROXY_VARS = ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "FTP_PROXY")
+PROTECTED = ("/dev", "/etc", "/proc", "/sys", "/run", "/var/run", "/var/lib/docker",
+             "/var/lib/containers", "/root")
+PATH_FIELD = re.compile(r'[,\r\n"\x00]')
+NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}")
+
+
+def fail(message: str) -> None:
+    raise ValueError(message)
+
+
+def image() -> str:
+    return f"agent-sandbox-cli:{os.getuid()}-{os.getgid()}"
+
+
+def state_root() -> Path:
+    return (Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+            / "agent-sandbox").resolve()
+
+
+def is_below(path: Path, parent: Path) -> bool:
+    return path == parent or path.is_relative_to(parent)
+
+
+def validate_mount(path: Path, config: Path, writable: bool) -> None:
+    protected = [Path(p).resolve() for p in PROTECTED]
+    if path == Path("/") or path == Path.home().resolve():
+        fail(f"refusing broad mount: {path}")
+    if path == Path("/mnt") or re.fullmatch(r"/mnt/[a-zA-Z]", str(path)):
+        fail(f"mount a project directory, not an entire Windows drive: {path}")
+    if any(is_below(path, parent) or is_below(parent, path) for parent in protected):
+        fail(f"refusing system directory: {path}")
+    credentials = [Path.home() / ".ssh", Path.home() / ".gnupg", Path.home() / ".aws",
+                   Path.home() / ".config", Path.home() / ".docker",
+                   Path.home() / ".codex", Path.home() / ".omp", state_root()]
+    if any(is_below(path, p.resolve()) or is_below(p.resolve(), path) for p in credentials):
+        fail(f"mount may expose host credentials or sandbox state: {path}")
+    if writable and is_below(config, path):
+        fail("store the trusted config outside any directory mounted read-write")
+    if PATH_FIELD.search(str(path)):
+        fail(f"unsupported character in mount path: {path}")
+    if not path.is_dir():
+        fail(f"mount is not an existing directory: {path}")
+
+
+def read_config(path: Path) -> tuple[str, bool, list[tuple[str, Path, str]], str | None]:
+    raw = tomllib.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    if set(raw) - {"network", "persist_home", "workdir", "mounts"}:
+        fail("unknown config keys: " + ", ".join(sorted(set(raw) -
+             {"network", "persist_home", "workdir", "mounts"})))
+    network = raw.get("network", "off")
+    if network not in ("off", "online"):
+        fail("network must be 'off' or 'online'")
+    persist = raw.get("persist_home", False)
+    if type(persist) is not bool:
+        fail("persist_home must be true or false")
+    mounts = raw.get("mounts", [])
+    if not isinstance(mounts, list):
+        fail("mounts must use [[mounts]] tables")
+    result, seen = [], set()
+    for entry in mounts:
+        if not isinstance(entry, dict) or set(entry) != {"name", "path", "mode"}:
+            fail("each mount needs exactly name, path and mode")
+        name, source, mode = entry["name"], entry["path"], entry["mode"]
+        if not isinstance(name, str) or not NAME.fullmatch(name) or name in seen:
+            fail(f"invalid or duplicate mount name: {name!r}")
+        if mode not in ("ro", "rw") or not isinstance(source, str) or not source:
+            fail("mount path must be a non-empty string and mode must be 'ro' or 'rw'")
+        resolved = (path.parent / Path(source).expanduser()).resolve(strict=True)
+        validate_mount(resolved, path, mode == "rw")
+        seen.add(name)
+        result.append((name, resolved, mode))
+    for _, readonly, mode in result:
+        if mode == "ro" and any(w == "rw" and
+                               (is_below(other, readonly) or is_below(readonly, other))
+                               for _, other, w in result):
+            fail(f"read-only and writable mounts overlap: {readonly}")
+    workdir = raw.get("workdir")
+    if workdir is not None and (not isinstance(workdir, str) or workdir not in seen):
+        fail("workdir must name a configured mount")
+    return network, persist, result, workdir
+
+
+def bind(source: Path, destination: str, mode: str) -> str:
+    fields = f"type=bind,src={source},dst={destination},bind-recursive=disabled"
+    return fields + (",readonly" if mode == "ro" else "")
+
+
+def run_command(config: Path, tool: str, args: list[str]) -> list[str]:
+    net, persist, mounts, workdir = read_config(config)
+    uid, gid = os.getuid(), os.getgid()
+    if uid == 0:
+        fail("run agentbox as your regular user, without sudo")
+    cmd = ["docker", "run", "--rm", "--init", "--interactive", "--read-only",
+           "--cap-drop=ALL", "--security-opt=no-new-privileges", "--pids-limit=512",
+           "--user", f"{uid}:{gid}", "--network", "none" if net == "off" else "bridge",
+           "--tmpfs", "/tmp:rw,nosuid,nodev,mode=1777",
+           "--workdir", f"/workspace/{workdir}" if workdir else "/workspace"]
+    if sys.stdin.isatty() and sys.stdout.isatty():
+        cmd.extend(["--tty", "--env", f"TERM={os.environ.get('TERM') or 'xterm-256color'}"])
+    # Do not let Docker CLI proxy defaults inject a host proxy into the sandbox.
+    for key in DOCKER_PROXY_VARS:
+        cmd.extend(["--env", f"{key}=", "--env", f"{key.lower()}="])
+    if persist:
+        profile = hashlib.sha256(os.fsencode(config)).hexdigest()[:20]
+        home = state_root() / profile / TOOLS[tool]
+        if PATH_FIELD.search(str(home)):
+            fail(f"unsupported character in state path: {home}")
+        home.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if home.is_symlink() or home.resolve() != home or home.stat().st_uid != uid:
+            fail("sandbox state must be a local directory owned by the current user")
+        home.chmod(0o700)
+        cmd.extend(["--mount", bind(home, "/home/agent", "rw")])
+    else:
+        cmd.extend(["--tmpfs", f"/home/agent:rw,nosuid,nodev,mode=0700,uid={uid},gid={gid}"])
+    for name, source, mode in mounts:
+        cmd.extend(["--mount", bind(source, f"/workspace/{name}", mode)])
+    # Codex's nested namespace sandbox cannot start under default Docker
+    # seccomp. Keep Codex's normal approvals and enforce isolation in Docker.
+    codex_config = ["-c", 'sandbox_mode="danger-full-access"'] if tool == "codex" else []
+    return cmd + [image(), TOOLS[tool], *codex_config, *args]
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path, help="trusted TOML config file")
+    sub = parser.add_subparsers(dest="action", required=True)
+    b = sub.add_parser("build", help="build the shared image")
+    b.add_argument("--codex-version")
+    b.add_argument("--omp-ref")
+    r = sub.add_parser("run", help="run a CLI; trailing arguments go to that CLI")
+    r.add_argument("tool", choices=TOOLS)
+    r.add_argument("args", nargs=argparse.REMAINDER)
+    options = parser.parse_args()
+    try:
+        if options.action == "build":
+            if os.getuid() == 0:
+                fail("run agentbox as your regular user, without sudo")
+            cmd = ["docker", "build", "--tag", image(),
+                   "--build-arg", f"AGENT_UID={os.getuid()}",
+                   "--build-arg", f"AGENT_GID={os.getgid()}"]
+            for key, value in (("CODEX_VERSION", options.codex_version), ("OMP_REF", options.omp_ref)):
+                if value:
+                    cmd.extend(["--build-arg", f"{key}={value}"])
+            cmd.append(str(ROOT / "agentbox"))
+        else:
+            local_config = options.config or os.environ.get("AGENTBOX_CONFIG")
+            default = (Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+                       / "agent-sandbox/agentbox.toml")
+            config = Path(local_config or default).expanduser().resolve()
+            if local_config and not config.is_file():
+                fail(f"config file does not exist: {config}")
+            args = options.args[1:] if options.args[:1] == ["--"] else options.args
+            cmd = run_command(config, options.tool, args)
+        return subprocess.call(cmd)
+    except FileNotFoundError as e:
+        print(f"agentbox: {e}; install Docker or check your config paths", file=sys.stderr)
+    except (ValueError, OSError, RuntimeError) as e:
+        print(f"agentbox: {e}", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

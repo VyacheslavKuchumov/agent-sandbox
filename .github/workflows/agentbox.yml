@@ -1,0 +1,23 @@
+name: Agentbox Linux smoke test
+on:
+  pull_request:
+    paths: ['agentbox/**', 'bin/agentbox', 'tests/test_agentbox*', '.github/workflows/agentbox.yml']
+  push:
+    branches: [main]
+    paths: ['agentbox/**', 'bin/agentbox', 'tests/test_agentbox*', '.github/workflows/agentbox.yml']
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 tests/test_agentbox.py
+      - run: bin/agentbox build
+      - run: python3 tests/test_agentbox_docker.py
+      - run: |
+          cfg=$(mktemp)
+          bin/agentbox --config "$cfg" run omp --version
+          bin/agentbox --config "$cfg" run antigravity --version
+          bin/agentbox --config "$cfg" run codex --version
