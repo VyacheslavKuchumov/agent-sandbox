@@ -1,5 +1,6 @@
 # Current local config, VLESS credentials and other private files.
 /agentbox.toml
+/tasks/
 /.env
 /secrets/*
 !/secrets/*.example

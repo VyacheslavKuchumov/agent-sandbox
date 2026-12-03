@@ -15,6 +15,7 @@ jobs:
       - uses: actions/checkout@v4
       - run: python3 tests/test_agentbox.py
       - run: python3 tests/test_agentbox_profiles.py
+      - run: python3 tests/test_agentbox_task_journal.py
       - run: bin/agentbox build
       - run: python3 tests/test_agentbox_docker.py
       - run: python3 tests/test_agentbox_vpn_docker.py
