@@ -13,6 +13,9 @@ UUID = "a41e43b7-dc43-4fd8-89e7-e5992d10a101"
 IMAGE = "agent-sandbox-vpn:local"
 TARGET = "agentbox-allowed.test"
 DENIED = "agentbox-denied.test"
+WILDCARD = "child.agentbox-wild.test"
+WILDCARD_APEX = "agentbox-wild.test"
+HTTP_EXTRA = "agentbox-http-extra-test"
 SERVER = "agentbox-vless-test"
 HTTP = "agentbox-http-test"
 EGRESS_NETWORK = "agentbox-vpn_egress"
@@ -28,7 +31,7 @@ with tempfile.TemporaryDirectory() as temp:
     secret.write_text(f"vless://{UUID}@{SERVER}:18888?type=tcp\n")
     secret.chmod(0o600)
     config = root / "agentbox.toml"
-    config.write_text(f'network="vpn"\nallow_domains=["{TARGET}"]\nvless_file="vless"\n')
+    config.write_text(f'network="vpn"\nallow_domains=["{TARGET}","*.{WILDCARD_APEX}"]\nvless_file="vless"\n')
     server_cfg = root / "server.json"
     server_cfg.write_text(json.dumps({
         "inbounds": [{"type": "vless", "tag": "in", "listen": "0.0.0.0",
@@ -42,7 +45,11 @@ with tempfile.TemporaryDirectory() as temp:
         docker(*compose[1:], "create", "--build", "vpn", env=env)
         docker("run", "-d", "--rm", "--name", HTTP, "--network", EGRESS_NETWORK,
                "--network-alias", TARGET, "--network-alias", DENIED,
+               "--network-alias", WILDCARD, "--network-alias", WILDCARD_APEX,
                launcher["image"](), "python3", "-m", "http.server", "80")
+        docker("run", "-d", "--rm", "--name", HTTP_EXTRA, "--network", EGRESS_NETWORK,
+               "--network-alias", "agentbox-extra.test", launcher["image"](),
+               "python3", "-m", "http.server", "8081")
         docker("run", "-d", "--rm", "--name", SERVER, "--network", EGRESS_NETWORK,
                "--mount", f"type=bind,src={server_cfg},dst=/server.json,readonly",
                "--entrypoint", "sing-box", IMAGE, "run", "-c", "/server.json")
@@ -65,7 +72,12 @@ with tempfile.TemporaryDirectory() as temp:
                 break
             time.sleep(1)
         assert allowed.returncode == 0, allowed.stderr
+        assert curl(f"http://{WILDCARD}/").returncode == 0
+        assert curl(f"http://{WILDCARD_APEX}/").returncode != 0
         assert curl(f"http://{DENIED}/").returncode != 0
+        logs_cmd, logs_env = launcher["vpn_command"](config, "logs")
+        logs = subprocess.run(logs_cmd, env=logs_env, check=True, capture_output=True, text=True)
+        assert TARGET in (logs.stdout + logs.stderr)
         assert curl(f"http://{target_ip}/").returncode != 0
         raw = f"import socket; socket.create_connection(('{target_ip}', 80), 2).close()"
         assert run("python3", "-c", raw, check=False).returncode != 0
@@ -73,6 +85,13 @@ with tempfile.TemporaryDirectory() as temp:
             [*compose, "exec", "-T", "vpn", "python3", "-c", raw], env=env,
             capture_output=True, text=True)
         assert direct_from_gateway.returncode != 0, "gateway nftables allowed direct egress"
+        config.write_text('network="vpn"\nallow_domains=["*"]\nvless_file="vless"\n')
+        _, env = launcher["vpn_command"](config, "up")
+        docker(*compose[1:], "up", "-d", "--wait", "--wait-timeout", "35", "vpn", env=env)
+        cmd = launcher["run_command"](config, "omp", [])[:-1]
+        assert curl(f"http://{DENIED}/").returncode == 0
+        assert curl("http://agentbox-extra.test:8081/").returncode == 0
+        assert run("python3", "-c", raw, check=False).returncode != 0
         docker("stop", "--timeout", "2", SERVER)
         assert curl(f"http://{TARGET}/").returncode != 0
         assert run("python3", "-c", raw, check=False).returncode != 0
@@ -83,5 +102,5 @@ with tempfile.TemporaryDirectory() as temp:
         docker(*compose[1:], "logs", "--no-color", "vpn", env=env)
         raise
     finally:
-        subprocess.run(["docker", "rm", "-f", SERVER, HTTP], check=False)
+        subprocess.run(["docker", "rm", "-f", SERVER, HTTP, HTTP_EXTRA], check=False)
         subprocess.run([*compose, "down"], env=env, check=False)
