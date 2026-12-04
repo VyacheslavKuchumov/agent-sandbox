@@ -1,5 +1,25 @@
 # Как запускать агентов
 
+## Agentbox: повседневный запуск
+
+Настрой [Docker для Linux / WSL 2 и TOML](README.md). В новом варианте нет
+ролей; контейнер выбирается не по профилю, а по CLI.
+
+```sh
+bin/agentbox build
+bin/agentbox vpn up     # только если network = "vpn"
+bin/agentbox run codex  # или: agy, omp
+```
+
+Для OMP с OpenRouter: `bin/agentbox run omp login openrouter`, затем
+выбери его модель через `/model`. `bin/agentbox vpn status` показывает
+состояние шлюза; `vpn stop` отключает агентам интернет, не трогая систему.
+Все эти команды можно запускать из панели Herdr.
+
+## Legacy: старый ролевой Compose
+
+Инструкция ниже нужна только для прежних ролей и их сервисов.
+
 Все команды выполняются из `~/agent-sandbox`. Подробности устройства описаны в `ARCHITECTURE.md`.
 
 ## 1. Один раз: подготовка
@@ -95,17 +115,9 @@ cmake, build-essential, sqlite3, ripgrep, fd, jq. Если чего-то не х
 это в `agents/base/Dockerfile`, проверьте `git diff` и выполните `bin/sandbox apply`. admin и cad собраны
 на базовом образе, поэтому пересобираются вместе с ним (cad весит около 5 ГБ, сборка долгая).
 
-## 6. Хост (необязательно)
+## 6. Необязательный мониторинг старого стека
 
-**Хост через VPN песочницы** (сначала выключите свой VPN с `tun0`):
-```sh
-bin/sandbox host-vpn install          # профиль: secrets/host/agent-vpn.nmconnection
-sudo install -m 600 -o root -g root secrets/host/agent-vpn.nmconnection /etc/NetworkManager/system-connections/
-sudo nmcli connection reload
-bin/sandbox host-vpn watch-install    # watcher: при падении туннеля хост идёт напрямую
-bin/sandbox host-vpn on
-```
-Если через VPN нужен только браузер, подключите PAC-файл `host/proxy.pac`.
-
-- **OpenSnitch:** `sudo sh host/opensnitch/install.sh` (ставит пакет, включает режим мониторинга, отправляет логи в Grafana).
-- **buildx**, чтобы сборки образов шли через VPN: `sudo pacman -S docker-buildx`.
+OpenSnitch наблюдает за процессами хоста отдельно от VPN. Для обычного
+запуска Agentbox он не нужен. Если ты когда-то настраивал хостовый VPN
+или прокси из предыдущей версии проекта, обновление репозитория не
+меняет уже установленные системные настройки.
