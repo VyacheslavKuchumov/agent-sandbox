@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Prepare a Linux/WSL Agentbox checkout and optionally sign in to Codex."""
 import argparse
-import json
 import os
 from pathlib import Path
 import re
@@ -9,9 +8,11 @@ import runpy
 import shlex
 import subprocess
 import sys
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 LAUNCHER = ROOT / "bin/agentbox"
+PROFILES = ("strict", "relaxed", "dangerous-full-access")
 
 
 def private_create(path, data):
@@ -40,34 +41,66 @@ def preflight():
         raise ValueError("Docker Compose v2 is unavailable")
 
 
-def select_config(requested):
+def choose_profile(options):
+    if options.profile:
+        return
+    if options.project or options.allow_domain or options.windows_home:
+        raise ValueError("use --profile with --project, --allow-domain or --windows-home")
+    if options.mode != "prepare" or not sys.stdin.isatty() or not sys.stdout.isatty():
+        options.profile = "strict"
+        return
+    print(
+        "Agentbox access for this new config (all modes use VPN only):\n"
+        "  1. strict: provider hosts only; optional read-only project\n"
+        "  2. relaxed: one read-write project; optional extra domains\n"
+        "  3. dangerous-full-access: agents can change permitted Linux/Windows folders"
+        " and reach any TCP destination through the VPN"
+    )
+    choice = input("Choose [1/2/3, default 1]: ").strip() or "1"
+    if choice not in ("1", "2", "3"):
+        raise ValueError("choose 1, 2 or 3; no config created")
+    options.profile = PROFILES[int(choice) - 1]
+    if options.profile in ("strict", "relaxed"):
+        prompt = ("Project directory (Enter for none): " if options.profile == "strict"
+                  else "Project directory (required): ")
+        project = input(prompt).strip()
+        options.project = Path(project) if project else None
+        if options.profile == "relaxed":
+            options.allow_domain = input("Extra domains, separated by spaces (Enter for none): ").split()
+    else:
+        home = input("Windows profile path, e.g. /mnt/c/Users/Name (optional): ").strip()
+        options.windows_home = Path(home) if home else None
+
+
+def select_config(options, launcher):
     xdg = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config").expanduser()
     default_dir = xdg / "agent-sandbox"
     external = default_dir / "agentbox.toml"
     local = ROOT / "agentbox.toml"
-    selected = requested or os.environ.get("AGENTBOX_CONFIG")
-    if selected:
-        config = Path(selected).expanduser().resolve()
-        if not config.is_file():
-            raise ValueError(f"selected config does not exist: {config}")
-        return config
-
-    if local.is_file() or external.is_file():
-        return (local if local.is_file() else external).resolve()
+    selected = options.config or os.environ.get("AGENTBOX_CONFIG")
+    existing = Path(selected).expanduser() if selected else (local if local.is_file() else external)
+    if selected and not existing.is_file():
+        raise ValueError(f"selected config does not exist: {existing}")
+    if existing.is_file():
+        if options.profile or options.project or options.allow_domain or options.windows_home:
+            raise ValueError("config already exists; use bin/agentbox-profile explicitly to change it")
+        return existing.resolve()
+    if local.is_symlink() or local.exists():
+        raise ValueError(f"cannot create a config at {local}")
 
     # Keep personal TOML next to the launcher, but keep the VLESS credential
     # outside the checkout. The launcher binds state to the config's path.
+    choose_profile(options)
     secret = (default_dir / "vless.url").resolve()
     if secret.is_relative_to(ROOT):
         raise ValueError("use an XDG_CONFIG_HOME outside the Agentbox checkout for VLESS")
+    profile = runpy.run_path(str(ROOT / "bin/agentbox-profile"))
+    mounts, domains = profile["profiles"](options, local, str(secret))
+    content = profile["render"](options.profile, True, str(secret), mounts, domains, True, True)
+    launcher["read_config"](local, raw=tomllib.loads(content.decode("utf-8")))
     default_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     private_create(secret, "")
-    template = (ROOT / "agentbox.example.toml").read_text(encoding="utf-8")
-    template = template.replace('network = "off"', 'network = "vpn"', 1)
-    template = template.replace("persist_home = false", "persist_home = true", 1)
-    # Insert before any TOML tables (including examples that might be uncommented).
-    setting = "vless_file = " + json.dumps(str(secret), ensure_ascii=False) + "\n"
-    private_create(local, setting + template)
+    private_create(local, content.decode("utf-8"))
     return local.resolve()
 
 
@@ -83,10 +116,10 @@ def login_vless_ready(secret):
     return bool(first)
 
 
-def run_setup(mode, requested):
+def run_setup(options):
     preflight()
     launcher = runpy.run_path(str(LAUNCHER))
-    config = select_config(requested)
+    config = select_config(options, launcher)
     print(f"Config: {config}", flush=True)
     network, persist, _, _, secret, domains = launcher["read_config"](config)
     command = [str(LAUNCHER), "--config", str(config)]
@@ -94,7 +127,7 @@ def run_setup(mode, requested):
     def invoke(*args):
         return subprocess.run([*command, *args], check=True)
 
-    if mode == "codex":
+    if options.mode == "codex":
         if network != "vpn" or not persist:
             raise ValueError('Codex setup needs network = "vpn" and persist_home = true; existing config was not changed')
         if not login_vless_ready(secret):
@@ -104,13 +137,13 @@ def run_setup(mode, requested):
     if capture("docker", "image", "inspect", launcher["image"]()).returncode:
         invoke("build")
 
-    if mode == "prepare":
+    if options.mode == "prepare":
         if network != "vpn" or not persist:
             print("For Codex login, set network = \"vpn\" and persist_home = true in the selected config.")
         if not login_vless_ready(secret):
             print(f"Save your VLESS URL as the first non-empty line in this private file: {secret}")
         display = ["bin/agentbox-setup"]
-        if requested:
+        if options.config:
             display += ["--config", str(config)]
         print("Then run: " + shlex.join([*display, "codex"]))
         return 0
@@ -133,16 +166,20 @@ def run_setup(mode, requested):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, help="existing trusted TOML (also honors AGENTBOX_CONFIG)")
+    parser.add_argument("--profile", choices=PROFILES, help="access preset for a new config")
+    parser.add_argument("--project", type=Path, help="project directory for strict/relaxed")
+    parser.add_argument("--allow-domain", action="append", default=[], help="extra relaxed domain (repeatable)")
+    parser.add_argument("--windows-home", type=Path, help="optional WSL profile path for dangerous-full-access")
     parser.add_argument("mode", choices=("prepare", "codex"), nargs="?", default="prepare")
     args = parser.parse_args()
     try:
-        return run_setup(args.mode, args.config)
+        return run_setup(args)
     except subprocess.CalledProcessError as e:
         return e.returncode if e.returncode > 0 else 128 - e.returncode
     except (ValueError, OSError, subprocess.TimeoutExpired) as e:
         print(f"agentbox-setup: {e}", file=sys.stderr)
         return 2
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, EOFError):
         return 130
 
 

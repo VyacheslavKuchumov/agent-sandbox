@@ -24,13 +24,31 @@ cd agent-sandbox
 bin/agentbox-setup
 ```
 
-Скрипт проверяет Docker и собирает образ, если его нет. Для нового checkout
-он создаёт игнорируемый Git `agentbox.toml` рядом с README (VPN и сохранение
-логина включены), а закрытый файл `vless.url` создаёт отдельно, обычно в
-`~/.config/agent-sandbox/`. Вставь действующую VLESS-ссылку в файл,
-путь к которому напечатает скрипт. Существующий конфиг и VLESS-файл не
-перезаписываются. Порядок выбора: явный `--config`, `AGENTBOX_CONFIG`,
-локальный `agentbox.toml`, затем существующий конфиг в XDG.
+Скрипт проверяет Docker и собирает образ, если его нет. На первом запуске
+в терминале предложит выбрать [пресет доступа](#готовые-профили):
+`strict` (по умолчанию), `relaxed` или `dangerous-full-access`. Без
+интерактивного терминала выбирается `strict`, если не указан `--profile`.
+
+```sh
+bin/agentbox-setup --profile strict --project ~/Projects/myapp
+bin/agentbox-setup --profile relaxed --project ~/Projects/myapp --allow-domain github.com
+bin/agentbox-setup --profile dangerous-full-access --windows-home "/mnt/c/Users/Name"
+```
+
+Последний вариант даёт запись в разрешённые папки Linux и смонтированных
+дисков WSL и весь TCP через VPN, но не открывает корень диска, системные
+папки, Docker socket или рабочую копию лаунчера. `--windows-home` опционален
+и добавляет разрешённые подпапки профиля Windows. В контейнере папки
+появятся под `/workspace`.
+
+Для нового checkout скрипт создаёт игнорируемый Git `agentbox.toml` рядом
+с README (VPN и сохранение логина включены) и отдельный закрытый файл
+`vless.url`, обычно в `~/.config/agent-sandbox/`. Вставь действующую VLESS-ссылку
+в файл, путь к которому напечатает скрипт. Существующий конфиг и VLESS-файл
+не перезаписываются. Порядок выбора: явный `--config`, `AGENTBOX_CONFIG`,
+локальный `agentbox.toml`, затем существующий конфиг в XDG. Чтобы намеренно
+сменить пресет уже созданного конфига, используй `bin/agentbox-profile`
+с тем же `--config`: он сохранит приватную резервную копию.
 
 Потом запусти:
 
