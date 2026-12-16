@@ -13,3 +13,6 @@ REPORT*.md
 
 .agentbox.toml.backup-*
 .agentbox.toml.new-*
+
+# Personal copies of agent skills
+/skills/

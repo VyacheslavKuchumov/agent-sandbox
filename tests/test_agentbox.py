@@ -305,6 +305,55 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(Path(result[-1]), LAUNCHER.parent.parent / "agentbox")
 
 
+    def test_skill_store_shared_read_only_and_per_cli_writable(self):
+        self.config.write_text("persist_skills = true\n")
+        result = self.call("skills")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        base = Path(result.stdout.strip())
+        self.assertTrue((base / "shared").is_dir())
+        private = {
+            "codex": [("codex", ".codex/skills")],
+            "agy": [("agy", ".gemini/config/skills")],
+            "antigravity": [("agy", ".gemini/config/skills")],
+            "omp": [("omp/skills", ".omp/agent/skills"), ("omp/managed", ".omp/agent/managed-skills")],
+        }
+        for tool, paths in private.items():
+            cmd = self.options("run", tool, "--version")
+            binds = [value for value in cmd if value.startswith("type=bind,")]
+            expected = [f"type=bind,src={base}/shared,dst=/home/agent/.agents/skills,"
+                        "bind-recursive=disabled,readonly"]
+            expected.extend(f"type=bind,src={base}/{src},dst=/home/agent/{dst},bind-recursive=disabled"
+                            for src, dst in paths)
+            self.assertEqual(binds, expected)
+            self.assertIn("none", cmd)
+            self.assertNotIn("/home/agent", [a.split("dst=")[-1].split(",")[0] for a in binds])
+        first = base
+        self.config = self.root / "other.toml"
+        self.config.write_text("persist_skills = true\n")
+        self.assertNotEqual(self.call("skills").stdout.strip(), str(first))
+
+    def test_skills_fail_closed_for_symlink_and_existing_home_skills(self):
+        self.config.write_text("persist_skills = true\npersist_home = true\n")
+        base = Path(self.call("skills").stdout.strip())
+        self.options("run", "codex", "--version")
+        target = base.parent / "codex/.codex/skills"
+        (target / "existing").mkdir()
+        self.assertIn("existing skills at", self.call("run", "codex", "--version").stderr)
+        shared = base / "shared"
+        shared.rmdir()
+        shared.symlink_to(self.reference, target_is_directory=True)
+        self.assertIn("non-symlink", self.call("run", "omp", "--version").stderr)
+
+    def test_skill_store_opt_in_and_does_not_expose_vless(self):
+        self.assertIn("set persist_skills", self.call("skills").stderr)
+        self.config.write_text("persist_skills = true\n")
+        base = Path(self.call("skills").stdout.strip())
+        secret = base / "codex/secret.url"
+        secret.touch(mode=0o600)
+        self.config.write_text("persist_skills = true\nvless_file = " + json.dumps(str(secret)) + "\n")
+        self.assertIn("outside the skill store", self.call("run", "codex", "--version").stderr)
+
+
 class DoctorTests(unittest.TestCase):
     def setUp(self):
         self.doctor = runpy.run_path(str(LAUNCHER))["doctor"]

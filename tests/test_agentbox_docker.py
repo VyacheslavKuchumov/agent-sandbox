@@ -77,3 +77,55 @@ assert not os.access(rule, os.W_OK)
     logs = list((root / "tasks").glob("*/status.md"))
     assert len(logs) == 2
     assert all("Docker wrote this update." in p.read_text() for p in logs)
+
+# Compare shared and CLI-private binds using the real image and runtime,
+# without launching a model or accessing the network.
+with tempfile.TemporaryDirectory() as temp:
+    root = Path(temp)
+    config = root / "agentbox.toml"
+    fn = launcher["run_command"]
+    state = fn.__globals__["state_root"]
+    scope = fn.__globals__
+    destinations = {
+        "codex": ("codex", ".codex/skills"),
+        "agy": ("agy", ".gemini/config/skills"),
+        "omp": ("omp/skills", ".omp/agent/skills"),
+    }
+    try:
+        scope["state_root"] = lambda: root / "state"
+        base = scope["profile_state"](config) / "skills"
+        for persist in (False, True):
+            config.write_text(f"persist_skills=true\npersist_home={str(persist).lower()}\n")
+            for tool, (folder, target) in destinations.items():
+                cmd = fn(config, tool, ["--version"])
+                shared = base / "shared/smoke/SKILL.md"
+                shared.parent.mkdir(exist_ok=True)
+                shared.write_text("shared skill")
+                own = base / folder / "mine/SKILL.md"
+                if own.exists():
+                    own.unlink()
+                script = """
+import errno, sys
+from pathlib import Path
+home = Path.home()
+shared = home / '.agents/skills/smoke/SKILL.md'
+assert shared.read_text() == 'shared skill'
+try:
+    shared.write_text('should not write')
+except OSError as e:
+    assert e.errno in (errno.EROFS, errno.EACCES), e
+else:
+    raise AssertionError('shared skills are writable')
+private = home / sys.argv[1] / 'mine/SKILL.md'
+private.parent.mkdir(exist_ok=True)
+private.write_text('private skill')
+if sys.argv[1] == '.omp/agent/skills':
+    (home / '.omp/agent/managed-skills/smoke.txt').write_text('managed skill')
+"""
+                prefix = cmd[:cmd.index(scope["image"]()) + 1]
+                subprocess.run([*prefix, "python3", "-c", script, target], check=True)
+                assert shared.read_text() == "shared skill"
+                assert own.read_text() == "private skill"
+        assert (base / "omp/managed/smoke.txt").read_text() == "managed skill"
+    finally:
+        scope["state_root"] = state
