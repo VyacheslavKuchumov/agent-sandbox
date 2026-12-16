@@ -129,3 +129,30 @@ if sys.argv[1] == '.omp/agent/skills':
         assert (base / "omp/managed/smoke.txt").read_text() == "managed skill"
     finally:
         scope["state_root"] = state
+
+# A new container should see the same CLI state by default. Explicit false
+# uses a fresh HOME without deleting the persistent state.
+with tempfile.TemporaryDirectory() as temp:
+    root = Path(temp)
+    config = root / "agentbox.toml"
+    config.touch()
+    fn = launcher["run_command"]
+    state = fn.__globals__["state_root"]
+    try:
+        fn.__globals__["state_root"] = lambda: root / "state"
+        for contents, script in (
+            ("", "marker.write_text('saved')"),
+            ("", "assert marker.read_text() == 'saved'"),
+            ("persist_home = false\n", "assert not marker.exists()"),
+            ("", "assert marker.read_text() == 'saved'"),
+        ):
+            config.write_text(contents)
+            cmd = fn(config, "omp", ["--version"])
+            prefix = cmd[:cmd.index(launcher["image"]()) + 1]
+            subprocess.run(
+                [*prefix, "python3", "-c",
+                 "from pathlib import Path; marker = Path.home() / 'state'; " + script],
+                check=True,
+            )
+    finally:
+        fn.__globals__["state_root"] = state

@@ -202,7 +202,7 @@ def read_config(path: Path, *, raw: dict | None = None) -> tuple[str, bool, list
     vless_file = (path.parent / Path(raw_vless).expanduser()).resolve()
     if vless_file == path:
         fail("store the VLESS URL in a separate private file")
-    persist = raw.get("persist_home", False)
+    persist = raw.get("persist_home", True)
     if type(persist) is not bool:
         fail("persist_home must be true or false")
     mounts = raw.get("mounts", [])
