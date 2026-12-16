@@ -10,8 +10,10 @@
 3. Репозиторий, проекты и приватный VLESS-файл держи в Linux-файловой
    системе, не под `/mnt/c`. Из терминала WSL проверь `docker info`,
    затем следуй [README](README.md).
-4. Herdr запускай в том же дистрибутиве. В панели Herdr выполняй
+4. Открой Orca на Windows, а в **Settings → Terminal → Default shell**
+   выбери WSL. В обычном терминале нужного дистрибутива выполняй
    `bin/agentbox run codex`, `bin/agentbox run agy` или `bin/agentbox run omp`.
+   [Инструкции для Quick Commands](README.md#orca).
 
 VPN доступен только контейнерам агентов. Для этого не надо менять
 системный VPN, прокси Windows, браузер или маршруты WSL.

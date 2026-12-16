@@ -247,24 +247,38 @@ VLESS-сервера может резолвиться при запуске ш�
 Доступ к Docker на хосте сам по себе даёт возможность менять контейнеры
 и сети, поэтому Docker socket агенту не передаётся.
 
-## Herdr
+## Orca
 
-Запусти Herdr на Linux-хосте или **в том же WSL 2-дистрибутиве**, где доступен
-Docker. В каждой панели запускай нужный CLI той же командой:
+Установи [Orca](https://orca.dev/docs/install) на хост. Открой обычный
+терминал в Orca; на Windows выбери **Settings → Terminal → Default shell
+→ WSL** и тот дистрибутив, где работает Docker.
 
 ```sh
 cd ~/agent-sandbox
 bin/agentbox run codex
-# В других панелях:
-bin/agentbox run agy
-bin/agentbox run omp
+# Для других терминалов: bin/agentbox run agy или bin/agentbox run omp
 ```
 
-Herdr остаётся снаружи контейнера. В интерактивной панели лаунчер сам
-ставит подсказку `HERDR_AGENT` на хостовый процесс Docker. Это помогает
-[экранному распознаванию](https://herdr.dev/tui/docs/agents/#vms-and-sandbox-wrappers),
-но не включает отдельные хуки статуса OMP или встроенное восстановление
-сессий. Сокет Herdr не монтируется, сеть и папки ограничивает тот же TOML.
+Для запуска в один клик добавь команды в
+[Settings → Quick Commands](https://orca.dev/docs/terminal#quick-commands).
+Если рабочая папка в Orca другая, в Quick Command используй абсолютный
+путь к `bin/agentbox`. При доступной [Orca CLI](https://orca.dev/docs/cli/overview)
+открой отдельную вкладку командой (на Linux нужен `orca-ide` в PATH):
+
+```sh
+bin/agentbox-orca codex
+bin/agentbox-orca --worktree 'path:/home/me/Projects/myapp' omp
+bin/agentbox-orca --print-command agy   # строка для Quick Command или WSL-терминала
+```
+
+Если CLI Orca недоступна из WSL, вставь строку из `--print-command` в обычный терминал Orca с оболочкой WSL.
+
+Orca работает снаружи контейнера. Используй обычный Terminal или Quick
+Command, **не встроенный запуск агента и не Chat**: они могут запустить
+CLI напрямую на хосте. Здесь все три команды идут через `bin/agentbox`
+и не меняют ограничения TOML. Токены проекта не импортируются в Orca
+этими командами; сокеты Orca и Docker внутрь не передаются. Нативные
+чаты и автоматический статус агентов Orca для такого запуска не проверены.
 
 ## Остальные документы
 

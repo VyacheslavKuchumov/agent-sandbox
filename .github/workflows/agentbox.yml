@@ -1,10 +1,10 @@
 name: Agentbox Linux smoke test
 on:
   pull_request:
-    paths: ['agentbox/**', 'vpn/**', 'bin/agentbox', 'bin/agentbox-profile', 'tests/test_agentbox*', '.github/workflows/agentbox.yml']
+    paths: ['agentbox/**', 'vpn/**', 'bin/agentbox', 'bin/agentbox-orca', 'bin/agentbox-profile', 'tests/test_agentbox*', '.github/workflows/agentbox.yml']
   push:
     branches: [main]
-    paths: ['agentbox/**', 'vpn/**', 'bin/agentbox', 'bin/agentbox-profile', 'tests/test_agentbox*', '.github/workflows/agentbox.yml']
+    paths: ['agentbox/**', 'vpn/**', 'bin/agentbox', 'bin/agentbox-orca', 'bin/agentbox-profile', 'tests/test_agentbox*', '.github/workflows/agentbox.yml']
 permissions:
   contents: read
 jobs:
@@ -16,6 +16,7 @@ jobs:
       - run: python3 tests/test_agentbox.py
       - run: python3 tests/test_agentbox_profiles.py
       - run: python3 tests/test_agentbox_task_journal.py
+      - run: python3 tests/test_agentbox_orca.py
       - run: bin/agentbox build
       - run: python3 tests/test_agentbox_docker.py
       - run: python3 tests/test_agentbox_vpn_docker.py

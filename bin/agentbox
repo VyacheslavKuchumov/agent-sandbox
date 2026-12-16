@@ -16,7 +16,6 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 TOOLS = {"omp": "omp", "agy": "agy-session", "antigravity": "agy-session", "codex": "codex"}
-HERDR_AGENTS = {"omp": "omp", "agy": "agy", "antigravity": "agy", "codex": "codex"}
 VPN_NETWORK = "agentbox-vpn-agents"
 VPN_PROXY = "10.89.253.2:7890"
 VPN_SUBNET = "10.89.253.0/24"
@@ -456,9 +455,6 @@ def main() -> int:
             else:
                 args = options.args[1:] if options.args[:1] == ["--"] else options.args
                 cmd = run_command(config, options.tool, args)
-                if sys.stdin.isatty() and sys.stdout.isatty():
-                    env.setdefault("HERDR_AGENT", HERDR_AGENTS[options.tool])
-        # Herdr needs the hint on the host-side process, not in the container.
         os.execvpe(cmd[0], cmd, env)
     except FileNotFoundError as e:
         print(f"agentbox: {e}; install Docker or check your config paths", file=sys.stderr)
