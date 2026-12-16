@@ -83,7 +83,20 @@ def is_below(path: Path, parent: Path) -> bool:
     return path == parent or path.is_relative_to(parent)
 
 
+def control_path_key(path: Path) -> Path:
+    # Drive mounts in WSL commonly use case-insensitive lookup. Conservatively
+    # compare their components case-insensitively even on per-directory opt-ins.
+    parts = path.parts
+    if len(parts) >= 3 and parts[:2] == ("/", "mnt") and re.fullmatch(r"[a-zA-Z]", parts[2]):
+        return Path(*(part.casefold() for part in parts))
+    return path
+
+
 def validate_mount(path: Path, config: Path, writable: bool) -> None:
+    if writable:
+        control, candidate = control_path_key(ROOT), control_path_key(path)
+        if is_below(control, candidate) or is_below(candidate, control):
+            fail("read-write mount overlaps the Agentbox control checkout; use a separate clone")
     protected = [Path(p).resolve() for p in PROTECTED]
     if path == Path("/") or path == Path.home().resolve():
         fail(f"refusing broad mount: {path}")

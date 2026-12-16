@@ -115,6 +115,44 @@ class LauncherTests(unittest.TestCase):
                 self.assertEqual(p.stdout, "")
                 self.assertIn("agentbox:", p.stderr)
 
+    def test_control_checkout_is_not_writable_even_without_task_logs(self):
+        control = LAUNCHER.parent.parent
+        for path in (control, control.parent, LAUNCHER.parent):
+            with self.subTest(path=path):
+                self.config.write_text("task_logs=false\n[[mounts]]\nname=\"p\"\n"
+                                       f"path={json.dumps(str(path))}\nmode=\"rw\"\n")
+                result = self.call("run", "omp", "--version")
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("Agentbox control checkout", result.stderr)
+                self.assertEqual(result.stdout, "")
+
+    def test_control_checkout_readonly_and_separate_project_writable(self):
+        self.config.write_text("task_logs=false\n[[mounts]]\nname=\"source\"\n"
+                               f"path={json.dumps(str(LAUNCHER.parent))}\nmode=\"ro\"\n"
+                               "[[mounts]]\nname=\"project\"\n"
+                               "path=\"project with spaces\"\nmode=\"rw\"\n")
+        result = self.options("run", "omp", "--version")
+        self.assertIn(f"type=bind,src={LAUNCHER.parent},dst=/workspace/source,"
+                      "bind-recursive=disabled,readonly", result)
+        self.assertIn(f"type=bind,src={self.project},dst=/workspace/project,"
+                      "bind-recursive=disabled", result)
+
+    def test_control_checkout_aliases_are_checked(self):
+        alias = self.root / "agentbox-src"
+        alias.symlink_to(LAUNCHER.parent)
+        self.config.write_text('[[mounts]]\nname="alias"\npath="agentbox-src"\nmode="rw"\n')
+        p = self.call("run", "omp", "--version")
+        self.assertEqual(p.returncode, 2, p.stderr)
+        self.assertIn("Agentbox control checkout", p.stderr)
+
+    def test_control_checkout_on_windows_drive_checks_path_without_case(self):
+        validate = runpy.run_path(str(LAUNCHER))["validate_mount"]
+        with patch.dict(validate.__globals__, ROOT=Path("/mnt/c/Users/Alice/Agentbox")):
+            for path in ("/mnt/C/users/alice/agentbox", "/mnt/c/USERS/ALICE",
+                         "/mnt/c/Users/Alice/AgentBox/BIN"):
+                with self.subTest(path=path), self.assertRaisesRegex(ValueError, "control checkout"):
+                    validate(Path(path), self.config, writable=True)
+
     def test_readonly_path_cannot_be_exposed_again_via_symlink(self):
         (self.root / "alias").symlink_to(self.reference)
         self.config.write_text('[[mounts]]\nname="r"\npath="reference"\nmode="ro"\n'
