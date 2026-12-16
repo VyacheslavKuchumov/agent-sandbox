@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
+import fcntl
 from datetime import datetime, timezone
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -21,6 +24,7 @@ VPN_NETWORK = "agentbox-vpn-agents"
 VPN_PROXY = "10.89.253.2:7890"
 VPN_SUBNET = "10.89.253.0/24"
 VPN_DRIVER_OPT = "com.docker.network.bridge.gateway_mode_ipv4"
+VPN_SESSION_LABEL = "io.agentbox.vpn-session=1"
 CONFIG_KEYS = {"network", "persist_home", "workdir", "mounts", "vless_file",
                "web", "allow_domains", "task_logs"}
 JOURNAL_DIR = "/task-log"
@@ -246,6 +250,70 @@ def bind(source: Path, destination: str, mode: str) -> str:
     return fields + (",readonly" if mode == "ro" else "")
 
 
+@contextmanager
+def vpn_lifecycle_lock():
+    # Keep one lock across config paths, checkouts, and XDG state overrides for
+    # this Unix user. Never remove the lock file: waiters share its inode.
+    uid = os.getuid()
+    if uid == 0:
+        fail("run agentbox as your regular user, without sudo")
+    lock_path = Path("/tmp") / f"agentbox-vpn-lifecycle-{uid}.lock"
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != uid
+                or info.st_mode & 0o077 or info.st_nlink != 1):
+            fail("VPN lifecycle lock must be a private regular file owned by the current user")
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def refuse_active_vpn_sessions(action: str, env: dict[str, str]) -> None:
+    def listing(*args):
+        result = subprocess.run(["docker", "ps", *args], env=env, capture_output=True,
+                                text=True, check=False)
+        if result.returncode:
+            fail("could not check VPN sessions with Docker; refusing to change the gateway")
+        return result.stdout.splitlines()
+
+    # Include created containers: one may be about to start, before Docker
+    # attaches it to the bridge. Legacy live sessions lack this label.
+    reserved = listing("--all", "--quiet", "--filter", f"label={VPN_SESSION_LABEL}")
+    legacy = listing("--filter", f"network={VPN_NETWORK}", "--format",
+                     '{{.ID}} {{.Label "com.docker.compose.project"}} '
+                     '{{.Label "com.docker.compose.service"}}')
+    peers = [line for line in legacy if line.split()[1:] != ["agentbox-vpn", "vpn"]]
+    if reserved or peers:
+        fail(f"cannot run vpn {action} while VPN sessions are active or starting; "
+             "close them first (vpn stop remains available)")
+
+
+def launch_vpn_session(config: Path, tool: str, args: list[str], raw: dict,
+                       env: dict[str, str]) -> int:
+    with vpn_lifecycle_lock():
+        cmd = run_command(config, tool, args, raw=raw)
+        # Creation reserves the verified policy before releasing the lock.
+        # Foreground attachment must happen outside the lock so other
+        # sessions can start and an emergency stop can still run.
+        created = subprocess.run([cmd[0], "create", "--label", VPN_SESSION_LABEL, *cmd[2:]],
+                                 env=env, stdout=subprocess.PIPE, text=True, check=False)
+        if created.returncode:
+            return created.returncode
+        cid = created.stdout.strip()
+        if not re.fullmatch(r"[a-f0-9]{64}", cid):
+            fail("Docker did not return a valid VPN session container ID")
+    try:
+        return subprocess.run(["docker", "start", "--attach", "--interactive", cid],
+                              env=env, check=False).returncode
+    finally:
+        # --rm normally cleans up. Remove a never-started reservation if
+        # attach/start failed, without forcibly removing a running container.
+        subprocess.run(["docker", "rm", cid], env=env, check=False,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
 def policy_digest(domains: tuple[str, ...], secret: Path) -> str:
     content = b"agentbox-policy-v2\0" + os.fsencode(secret) + b"\0" + "\n".join(domains).encode()
     return hashlib.sha256(content).hexdigest()
@@ -382,8 +450,9 @@ def journal_instructions(tool: str, args: list[str], journal: Path, home: Path |
     return []
 
 
-def run_command(config: Path, tool: str, args: list[str]) -> list[str]:
-    raw = config_values(config)
+def run_command(config: Path, tool: str, args: list[str], *, raw: dict | None = None) -> list[str]:
+    if raw is None:
+        raw = config_values(config)
     net, persist, mounts, workdir, secret, domains = read_config(config, raw=raw)
     if net == "vpn":
         verify_vpn_network(domains, secret)
@@ -540,12 +609,20 @@ def main() -> int:
                 return doctor(config, options.check_vpn)
             if options.action == "vpn":
                 cmd, env = vpn_command(config, options.vpn_action)
+                if options.vpn_action in ("up", "stop", "down"):
+                    with vpn_lifecycle_lock():
+                        if options.vpn_action != "stop":
+                            refuse_active_vpn_sessions(options.vpn_action, env)
+                        return subprocess.run(cmd, env=env, check=False).returncode
             else:
                 args = options.args[1:] if options.args[:1] == ["--"] else options.args
-                cmd = run_command(config, options.tool, args)
+                raw = config_values(config)
                 if options.herdr and sys.stdin.isatty() and sys.stdout.isatty():
                     # Herdr watches the host-side process, not Docker's env.
                     env.setdefault("HERDR_AGENT", HERDR_AGENTS[options.tool])
+                if raw.get("network") == "vpn":
+                    return launch_vpn_session(config, options.tool, args, raw, env)
+                cmd = run_command(config, options.tool, args, raw=raw)
         os.execvpe(cmd[0], cmd, env)
     except FileNotFoundError as e:
         print(f"agentbox: {e}; install Docker or check your config paths", file=sys.stderr)
