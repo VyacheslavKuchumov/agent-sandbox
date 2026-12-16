@@ -86,6 +86,35 @@ mode = "ro"
   `/tmp`, HOME CLI и папки, выбранные как `rw`. Docker снижает риск случайного
   доступа, но не заменяет отдельную VM для заведомо враждебного кода.
 
+### Готовые профили
+
+Скрипт записывает новый TOML и сохраняет предыдущий рядом отдельной
+закрытой копией. Без `--config` он использует обычный путь Agentbox.
+Профили не меняют системные права или настройки подтверждений внутри CLI.
+
+```sh
+bin/agentbox-profile strict --project ~/Projects/myapp
+bin/agentbox-profile relaxed --project ~/Projects/myapp --allow-domain github.com
+bin/agentbox-profile dangerous-full-access
+# В WSL, чтобы добавить папки своего профиля Windows:
+bin/agentbox-profile dangerous-full-access --windows-home /mnt/c/Users/YourName
+bin/agentbox vpn up
+```
+
+- `strict`: только хосты провайдеров; без `--project` папки не монтируются,
+  с ним папка подключается только на чтение.
+- `relaxed`: указанный проект на запись и дополнительные сайты из
+  `--allow-domain` (можно повторять).
+- `dangerous-full-access`: доступные каталоги данных дома Linux и на
+  смонтированных WSL-дисках на запись, любой TCP через VPN. Системные
+  каталоги и Docker socket не подключаются. Так запускай только то,
+  чему доверяешь: агент может изменять и удалять файлы в папках `rw`.
+
+Настройки `persist_home` и пути VLESS сохраняются из старого TOML.
+Скрипт заменяет остальные настройки профилем; ручные правки можно
+восстановить из бэкапа. С нестандартным файлом передай тот же
+`--config` и в `bin/agentbox --config FILE vpn up`.
+
 ### Wildcard для папок Linux и Windows
 
 Вместо одной папки можно дать шаблон `*`, `?` или `[a-z]`. Реальные папки

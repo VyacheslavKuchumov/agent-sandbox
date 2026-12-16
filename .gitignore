@@ -9,3 +9,6 @@ REPORT*.md
 /agents/base/sbx-ca.crt
 /web-outbox/*
 /proposals/*
+
+.agentbox.toml.backup-*
+.agentbox.toml.new-*

@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""Write a strict, relaxed, or dangerous-full-access Agentbox TOML preset."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import stat
+import sys
+import tempfile
+import tomllib
+
+LAUNCHER = runpy.run_path(str(Path(__file__).resolve().with_name("agentbox")))
+
+
+def config_path(explicit: Path | None) -> Path:
+    default = (Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+               / "agent-sandbox/agentbox.toml")
+    path = Path(explicit or os.environ.get("AGENTBOX_CONFIG") or default).expanduser()
+    if path.is_symlink():
+        raise ValueError(f"refusing to replace a symlink: {path}")
+    return path.resolve()
+
+
+def read_existing(config: Path) -> bytes | None:
+    try:
+        fd = os.open(config, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError("config must be a regular TOML file")
+        return stream.read()
+
+
+def old_settings(previous: bytes | None, config: Path) -> tuple[bool, str | None]:
+    raw = tomllib.loads(previous.decode("utf-8")) if previous is not None else {}
+    persist = raw.get("persist_home", False)
+    secret = raw.get("vless_file")
+    if type(persist) is not bool:
+        raise ValueError("the existing persist_home must be true or false")
+    if secret is not None:
+        if not isinstance(secret, str) or not secret.strip():
+            raise ValueError("the existing vless_file must be a non-empty path")
+        if (config.parent / Path(secret).expanduser()).resolve() == config:
+            raise ValueError("the VLESS URL must be stored outside the TOML")
+    return persist, secret
+
+
+def ordinary_matches(pattern: str, config: Path, secret: Path) -> bool:
+    _, candidates = LAUNCHER["mount_candidates"](pattern, config)
+    for _, path in candidates:
+        try:
+            LAUNCHER["validate_mount"](path, config, True)
+            if LAUNCHER["is_below"](secret, path):
+                continue
+        except ValueError:
+            continue
+        return True
+    return False
+
+
+def profiles(options: argparse.Namespace, config: Path,
+             secret_text: str | None) -> tuple[list[tuple[str, str, str]], list[str]]:
+    profile = options.profile
+    secret = (config.parent / Path(secret_text or
+              (LAUNCHER["ROOT"] / "secrets/vless.url")).expanduser()).resolve()
+    mounts: list[tuple[str, str, str]] = []
+    domains = sorted(set(options.allow_domain))
+    if profile != "relaxed" and domains:
+        raise ValueError("--allow-domain is only valid for relaxed")
+    if any(d == "*" or not LAUNCHER["valid_domain"](d) for d in domains):
+        raise ValueError("--allow-domain needs a domain or *.example.com; bare * is not allowed")
+    if profile != "dangerous-full-access" and options.windows_home:
+        raise ValueError("--windows-home is only valid for dangerous-full-access")
+    if profile == "relaxed" and not options.project:
+        raise ValueError("relaxed requires --project DIR")
+    if options.project:
+        if profile == "dangerous-full-access":
+            raise ValueError("--project is only valid for strict or relaxed")
+        if LAUNCHER["GLOB_MAGIC"].search(str(options.project)):
+            raise ValueError("--project must be a single directory, not a wildcard")
+        resolved = (Path.cwd() / options.project.expanduser()).resolve(strict=True)
+        LAUNCHER["validate_mount"](resolved, config, profile == "relaxed")
+        if LAUNCHER["is_below"](secret, resolved):
+            raise ValueError("the selected VLESS secret must not be visible in a project mount")
+        mounts.append(("project", str(resolved), "ro" if profile == "strict" else "rw"))
+    if profile == "dangerous-full-access":
+        if ordinary_matches("~/*", config, secret):
+            mounts.append(("linux-data", "~/*", "rw"))
+        if (os.environ.get("WSL_DISTRO_NAME") or os.environ.get("WSL_INTEROP")) and Path("/mnt").is_dir():
+            if ordinary_matches("/mnt/[a-z]/*", config, secret):
+                mounts.append(("windows-data", "/mnt/[a-z]/*", "rw"))
+        if options.windows_home:
+            home = options.windows_home
+            if (not re.fullmatch(r"/mnt/[a-z]/Users/[^/]+", str(home), re.IGNORECASE)
+                    or LAUNCHER["GLOB_MAGIC"].search(str(home))
+                    or home.name in (".", "..") or home.resolve(strict=True) != home
+                    or not home.is_dir()):
+                raise ValueError("--windows-home must be a real /mnt/<drive>/Users/<name> directory")
+            pattern = str(home / "*")
+            if not ordinary_matches(pattern, config, secret):
+                raise ValueError("--windows-home has no permitted folders to mount")
+            mounts.append(("windows-home", pattern, "rw"))
+    return mounts, domains
+
+
+def render(profile: str, persist: bool, secret: str | None,
+           mounts: list[tuple[str, str, str]], domains: list[str]) -> bytes:
+    def quote(value: str) -> str:
+        return json.dumps(value, ensure_ascii=False)
+
+    lines = [f"# Agentbox preset: {profile}", 'network = "vpn"',
+             'web = "all"' if profile == "dangerous-full-access" else 'web = "restricted"',
+             f"allow_domains = [{', '.join(quote(d) for d in domains)}]",
+             f"persist_home = {'true' if persist else 'false'}"]
+    if secret is not None:
+        lines.append(f"vless_file = {quote(secret)}")
+    if any(name == "project" for name, _, _ in mounts):
+        lines.append('workdir = "project"')
+    for name, path, mode in mounts:
+        lines.extend(["", "[[mounts]]", f"name = {quote(name)}", f"path = {quote(path)}",
+                      f"mode = {quote(mode)}"])
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+def private_write(config: Path, suffix: str, content: bytes) -> Path:
+    fd, filename = tempfile.mkstemp(dir=config.parent, prefix=f".{config.name}.{suffix}-")
+    path = Path(filename)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+    return path
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("profile", choices=("strict", "relaxed", "dangerous-full-access"))
+    parser.add_argument("--config", type=Path, help="trusted TOML path (created if missing)")
+    parser.add_argument("--project", type=Path, metavar="DIR", help="explicit strict/relaxed project")
+    parser.add_argument("--allow-domain", action="append", default=[], metavar="DOMAIN",
+                        help="additional relaxed domain; repeat to add more")
+    parser.add_argument("--windows-home", type=Path, metavar="DIR",
+                        help="optional WSL profile path for dangerous-full-access")
+    options = parser.parse_args()
+    try:
+        config = config_path(options.config)
+        previous = read_existing(config)
+        persist, secret = old_settings(previous, config)
+        mounts, domains = profiles(options, config, secret)
+        content = render(options.profile, persist, secret, mounts, domains)
+        config.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        stage = private_write(config, "new", content)
+        try:
+            # Validating beside the destination keeps paths relative to it.
+            LAUNCHER["read_config"](stage)
+            if read_existing(config) != previous:
+                raise ValueError("config changed while applying the preset; try again")
+            if previous is not None:
+                backup = private_write(config, "backup", previous)
+                print(f"Previous config saved to {backup}")
+            os.replace(stage, config)
+        finally:
+            stage.unlink(missing_ok=True)
+    except (OSError, ValueError, RuntimeError) as error:
+        print(f"agentbox-profile: {error}", file=sys.stderr)
+        return 2
+    print(f"Applied {options.profile} to {config}")
+    print("Run bin/agentbox vpn up with the same config before starting an agent.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
