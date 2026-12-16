@@ -40,4 +40,16 @@ COPY --chmod=755 agy-session /usr/local/bin/agy-session
 ENV HOME=/home/agent LANG=C.UTF-8
 USER agent
 WORKDIR /workspace
-RUN HOME=/tmp codex --version && HOME=/tmp omp --version && HOME=/tmp agy --version
+RUN set -eu; \
+    export HOME=/tmp; \
+    codex_version="$(codex --version 2>&1)"; \
+    omp_version="$(omp --version 2>&1)"; \
+    agy_version="$(agy --version 2>&1)"; \
+    test -n "$codex_version"; test -n "$omp_version"; test -n "$agy_version"; \
+    printf 'Codex: %s\nOMP: %s\nAntigravity CLI: %s\n' \
+        "$codex_version" "$omp_version" "$agy_version" > /tmp/agentbox-versions.txt
+USER root
+RUN install -o root -g root -m 0444 /tmp/agentbox-versions.txt \
+        /usr/local/share/agentbox-versions.txt \
+    && rm /tmp/agentbox-versions.txt
+USER agent

@@ -65,13 +65,60 @@ def orca_route(system: str, wsl: bool) -> str:
             "\nNo Orca installation or desktop settings were changed.")
 
 
-def refresh_image(version: str) -> None:
-    uid, gid = os.getuid(), os.getgid()
+def update_target(uid: int) -> str:
     if uid == 0:
         raise ValueError("run as your regular user, without sudo")
     launcher = runpy.run_path(str(ROOT / "bin/agentbox"))
-    target = launcher["image"]()
-    # Do not let a failed build or a failed tag operation change the active tag.
+    return launcher["image"]()
+
+
+def local_image_id(tag: str) -> str | None:
+    result = subprocess.run(
+        ["docker", "image", "ls", "--no-trunc", "--quiet", "--filter", f"reference={tag}"],
+        check=True, capture_output=True, text=True,
+    )
+    ids = set(result.stdout.split())
+    if not ids:
+        return None
+    if len(ids) != 1 or not re.fullmatch(r"sha256:[0-9a-f]{64}", next(iter(ids))):
+        raise ValueError(f"Docker returned an unexpected image ID for {tag}")
+    return next(iter(ids))
+
+
+def versions() -> None:
+    target = update_target(os.getuid())
+    current = local_image_id(target)
+    if current is None:
+        raise ValueError("no local Agentbox image; run bin/agentbox-update first")
+    result = subprocess.run(["docker", "run", "--rm", "--pull=never", "--network=none",
+                             "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+                             "--entrypoint", "/bin/cat", current,
+                             "/usr/local/share/agentbox-versions.txt"],
+                            capture_output=True, text=True, check=False)
+    if result.returncode:
+        raise ValueError("could not read the image version manifest; "
+                         "older images do not contain one")
+    print(f"{target} ({current})")
+    print(result.stdout, end="")
+
+
+def rollback_image() -> None:
+    target = update_target(os.getuid())
+    previous = local_image_id(f"{target}-previous")
+    if previous is None:
+        raise ValueError("no previous Agentbox image is available for rollback")
+    current = local_image_id(target)
+    if current == previous:
+        print(f"{target} already points to the previous image.")
+        return
+    subprocess.run(["docker", "image", "tag", previous, target], check=True)
+    print(f"Restored {target} to {previous}. Running containers, credentials, "
+          "configuration and VPN are unchanged.")
+
+
+def refresh_image(version: str) -> None:
+    uid, gid = os.getuid(), os.getgid()
+    target = update_target(uid)
     stage = f"{target.split(':')[0]}:update-{uid}-{uuid.uuid4().hex[:12]}"
     build = ["docker", "build", "--pull", "--no-cache", "--tag", stage,
              "--build-arg", f"AGENT_UID={uid}", "--build-arg", f"AGENT_GID={gid}",
@@ -79,8 +126,28 @@ def refresh_image(version: str) -> None:
     print(f"Building {target} with Codex {version}, current OMP and Antigravity CLI…", flush=True)
     subprocess.run(build, check=True)
     try:
-        # The Dockerfile already runs all three --version smoke checks.
-        subprocess.run(["docker", "image", "tag", stage, target], check=True)
+        # Dockerfile records versions only when all three smoke commands succeed.
+        # Save the old image by immutable ID before promoting the candidate.
+        current = local_image_id(target)
+        previous_tag = f"{target}-previous"
+        old_backup = local_image_id(previous_tag) if current is not None else None
+        if current is not None and current != old_backup:
+            subprocess.run(["docker", "image", "tag", current, previous_tag], check=True)
+        try:
+            subprocess.run(["docker", "image", "tag", stage, target], check=True)
+        except (OSError, subprocess.CalledProcessError):
+            if current is not None and current != old_backup:
+                # The active tag is unchanged on a failed tag operation. Restore
+                # its prior rollback target too, if Docker is still available.
+                restore = (["docker", "image", "tag", old_backup, previous_tag]
+                           if old_backup is not None
+                           else ["docker", "image", "rm", previous_tag])
+                try:
+                    subprocess.run(restore, check=True, capture_output=True)
+                except (OSError, subprocess.CalledProcessError):
+                    print(f"Could not restore the former rollback tag: {previous_tag}",
+                          file=sys.stderr)
+            raise
     finally:
         try:
             cleanup = subprocess.run(["docker", "image", "rm", stage], capture_output=True,
@@ -105,16 +172,18 @@ def refresh_vpn() -> None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    orca = parser.add_mutually_exclusive_group()
-    orca.add_argument("--orca", action="store_true", help="also print the official Orca update steps")
-    orca.add_argument("--orca-only", action="store_true",
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--orca", action="store_true", help="also print the official Orca update steps")
+    mode.add_argument("--orca-only", action="store_true",
                       help="show the official Orca update steps without rebuilding")
+    mode.add_argument("--versions", action="store_true", help="show the active local image versions")
+    mode.add_argument("--rollback", action="store_true", help="restore the previous CLI image tag")
     parser.add_argument("--vpn", action="store_true", help="also rebuild the pinned VPN image without restarting it")
     parser.add_argument("--codex-version", metavar="X.Y.Z",
                         help="use a specific stable Codex release instead of npm's latest tag")
     args = parser.parse_args(argv)
-    if args.orca_only and (args.codex_version is not None or args.vpn):
-        parser.error("--codex-version and --vpn cannot be used with --orca-only")
+    if (args.orca_only or args.versions or args.rollback) and (args.codex_version is not None or args.vpn):
+        parser.error("--codex-version and --vpn are only for updates")
     system = platform.system()
     if args.orca_only:
         print(orca_route(system, is_wsl()))
@@ -125,10 +194,15 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError("run the Agentbox image update on Linux or inside WSL 2")
         if os.getuid() == 0:
             raise ValueError("run as your regular user, without sudo")
-        refresh_image(stable_version(args.codex_version) if args.codex_version is not None
-                      else latest_codex())
+        if args.versions:
+            versions()
+        elif args.rollback:
+            rollback_image()
+        else:
+            refresh_image(stable_version(args.codex_version) if args.codex_version is not None
+                          else latest_codex())
     except subprocess.CalledProcessError:
-        print("agentbox-update: Docker update failed; the previous image tag is unchanged.",
+        print("agentbox-update: Docker operation failed; the active CLI image tag is unchanged.",
               file=sys.stderr)
         code = 1
     except (OSError, ValueError, RuntimeError) as error:
