@@ -129,9 +129,25 @@ def refresh_image(version: str) -> None:
         # Dockerfile records versions only when all three smoke commands succeed.
         # Save the old image by immutable ID before promoting the candidate.
         current = local_image_id(target)
-        if current is not None:
-            subprocess.run(["docker", "image", "tag", current, f"{target}-previous"], check=True)
-        subprocess.run(["docker", "image", "tag", stage, target], check=True)
+        previous_tag = f"{target}-previous"
+        old_backup = local_image_id(previous_tag) if current is not None else None
+        if current is not None and current != old_backup:
+            subprocess.run(["docker", "image", "tag", current, previous_tag], check=True)
+        try:
+            subprocess.run(["docker", "image", "tag", stage, target], check=True)
+        except (OSError, subprocess.CalledProcessError):
+            if current is not None and current != old_backup:
+                # The active tag is unchanged on a failed tag operation. Restore
+                # its prior rollback target too, if Docker is still available.
+                restore = (["docker", "image", "tag", old_backup, previous_tag]
+                           if old_backup is not None
+                           else ["docker", "image", "rm", previous_tag])
+                try:
+                    subprocess.run(restore, check=True, capture_output=True)
+                except (OSError, subprocess.CalledProcessError):
+                    print(f"Could not restore the former rollback tag: {previous_tag}",
+                          file=sys.stderr)
+            raise
     finally:
         try:
             cleanup = subprocess.run(["docker", "image", "rm", stage], capture_output=True,
@@ -156,12 +172,12 @@ def refresh_vpn() -> None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    orca = parser.add_mutually_exclusive_group()
-    orca.add_argument("--orca", action="store_true", help="also print the official Orca update steps")
-    orca.add_argument("--orca-only", action="store_true",
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--orca", action="store_true", help="also print the official Orca update steps")
+    mode.add_argument("--orca-only", action="store_true",
                       help="show the official Orca update steps without rebuilding")
-    orca.add_argument("--versions", action="store_true", help="show the active local image versions")
-    orca.add_argument("--rollback", action="store_true", help="restore the previous CLI image tag")
+    mode.add_argument("--versions", action="store_true", help="show the active local image versions")
+    mode.add_argument("--rollback", action="store_true", help="restore the previous CLI image tag")
     parser.add_argument("--vpn", action="store_true", help="also rebuild the pinned VPN image without restarting it")
     parser.add_argument("--codex-version", metavar="X.Y.Z",
                         help="use a specific stable Codex release instead of npm's latest tag")

@@ -42,10 +42,12 @@ class UpdateTests(unittest.TestCase):
         image_id = "sha256:" + "a" * 64
         result = subprocess.CompletedProcess([], 0, stdout=image_id + "\n")
         with patch("os.getuid", return_value=1001), patch("os.getgid", return_value=123), \
-                patch("subprocess.run", return_value=result) as docker, \
+                patch("subprocess.run", side_effect=[result, result,
+                                                      subprocess.CompletedProcess([], 0, stdout=""),
+                                                      result, result, result]) as docker, \
                 contextlib.redirect_stdout(io.StringIO()) as out:
             UPDATE["refresh_image"]("1.2.3")
-        build, inspect, remember, retag, cleanup = [call.args[0] for call in docker.call_args_list]
+        build, inspect, inspect_old_backup, remember, retag, cleanup = [call.args[0] for call in docker.call_args_list]
         self.assertEqual(build[:4], ["docker", "build", "--pull", "--no-cache"])
         self.assertIn("CODEX_VERSION=1.2.3", build)
         self.assertIn("AGENT_UID=1001", build)
@@ -54,6 +56,7 @@ class UpdateTests(unittest.TestCase):
         stage = build[build.index("--tag") + 1]
         self.assertNotEqual(stage, target)
         self.assertEqual(inspect[-1], f"reference={target}")
+        self.assertEqual(inspect_old_backup[-1], f"reference={target}-previous")
         self.assertEqual(remember, ["docker", "image", "tag", image_id, f"{target}-previous"])
         self.assertEqual(retag, ["docker", "image", "tag", stage, target])
         self.assertEqual(cleanup, ["docker", "image", "rm", stage])
@@ -85,13 +88,33 @@ class UpdateTests(unittest.TestCase):
         success = subprocess.CompletedProcess([], 0)
         error = subprocess.CalledProcessError(1, ["docker", "image", "tag"])
         with patch("os.getuid", return_value=1001), patch("os.getgid", return_value=123), \
-                patch("subprocess.run", side_effect=[success, current, error, success]) as docker, \
+                patch("subprocess.run", side_effect=[success, current,
+                                                     subprocess.CompletedProcess([], 0, stdout=""),
+                                                     error, success]) as docker, \
                 contextlib.redirect_stdout(io.StringIO()):
             with self.assertRaises(subprocess.CalledProcessError):
                 UPDATE["refresh_image"]("1.2.3")
         commands = [call.args[0] for call in docker.call_args_list]
-        self.assertEqual(commands[2][-1], "agent-sandbox-cli:1001-123-previous")
-        self.assertEqual(commands[3][:3], ["docker", "image", "rm"])
+        self.assertEqual(commands[3][-1], "agent-sandbox-cli:1001-123-previous")
+        self.assertEqual(commands[4][:3], ["docker", "image", "rm"])
+
+    def test_failed_promotion_restores_the_earlier_rollback_target(self):
+        old_backup = "sha256:" + "a" * 64
+        current = "sha256:" + "b" * 64
+        success = subprocess.CompletedProcess([], 0)
+        error = subprocess.CalledProcessError(1, ["docker", "image", "tag"])
+        with patch("os.getuid", return_value=1001), patch("os.getgid", return_value=123), \
+                patch("subprocess.run", side_effect=[
+                    success, subprocess.CompletedProcess([], 0, stdout=current),
+                    subprocess.CompletedProcess([], 0, stdout=old_backup),
+                    success, error, success, success,
+                ]) as docker, contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(subprocess.CalledProcessError):
+                UPDATE["refresh_image"]("1.2.3")
+        commands = [call.args[0] for call in docker.call_args_list]
+        self.assertEqual(commands[5], ["docker", "image", "tag", old_backup,
+                                       "agent-sandbox-cli:1001-123-previous"])
+        self.assertEqual(commands[6][:3], ["docker", "image", "rm"])
 
     def test_rollback_only_retags_existing_image(self):
         previous = "sha256:" + "a" * 64
