@@ -55,18 +55,19 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(data["allow_domains"], [])
         self.assertNotIn("mounts", data)
         self.assertTrue(data["task_logs"])
+        self.assertTrue(data["persist_skills"])
         self.assertEqual(stat.S_IMODE(self.config.stat().st_mode), 0o600)
         self.assertEqual(self.backups(), [])
 
     def test_private_backup_and_existing_auth_settings(self):
-        old = b'# Original settings\npersist_home = true\nvless_file = "my.vless"\ntask_logs = false\npersist_skills = true\n'
+        old = b'# Original settings\npersist_home = true\nvless_file = "my.vless"\ntask_logs = false\npersist_skills = false\n'
         self.config.write_bytes(old)
         self.config.chmod(0o644)
         self.ok("strict", "--project", self.project)
         data = self.current()
         self.assertTrue(data["persist_home"])
         self.assertFalse(data["task_logs"])
-        self.assertTrue(data["persist_skills"])
+        self.assertFalse(data["persist_skills"])
         self.assertEqual(data["vless_file"], "my.vless")
         self.assertEqual(data["workdir"], "project")
         self.assertEqual(data["mounts"][0]["mode"], "ro")

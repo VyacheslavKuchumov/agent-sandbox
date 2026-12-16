@@ -183,7 +183,7 @@ def read_config(path: Path, *, raw: dict | None = None) -> tuple[str, bool, list
     task_logs = raw.get("task_logs", False)
     if type(task_logs) is not bool:
         fail("task_logs must be true or false")
-    if type(raw.get("persist_skills", False)) is not bool:
+    if type(raw.get("persist_skills", True)) is not bool:
         fail("persist_skills must be true or false")
     network = raw.get("network", "off")
     if network not in ("off", "vpn"):
@@ -512,8 +512,8 @@ def skill_binds(config: Path, secret: Path, tool: str,
 def skills_path(config: Path) -> int:
     raw = config_values(config)
     _, _, _, _, secret, _ = read_config(config, raw=raw)
-    if not raw.get("persist_skills"):
-        fail("set persist_skills = true in the selected Agentbox config")
+    if not raw.get("persist_skills", True):
+        fail("skill storage is disabled by persist_skills = false in the selected config")
     uid = os.getuid()
     if uid == 0:
         fail("run agentbox as your regular user, without sudo")
@@ -562,7 +562,7 @@ def run_command(config: Path, tool: str, args: list[str], *, raw: dict | None = 
         cmd.extend(["--mount", bind(home, "/home/agent", "rw")])
     else:
         cmd.extend(["--tmpfs", f"/home/agent:rw,nosuid,nodev,mode=0700,uid={uid},gid={gid}"])
-    if raw.get("persist_skills"):
+    if raw.get("persist_skills", True):
         cmd.extend(skill_binds(config, secret, tool, home, uid))
     for name, source, mode in mounts:
         cmd.extend(["--mount", bind(source, f"/workspace/{name}", mode)])
@@ -588,7 +588,7 @@ def doctor(config: Path, check_vpn: bool) -> int:
     print(f"Config: {'valid' if config.is_file() else 'defaults (no config file)'}")
     print(f"Workdir: /workspace{('/' + workdir) if workdir else ''}")
     print(f"Persistent CLI home: {'on' if persist else 'off'}")
-    print(f"Persistent skills: {'on' if raw.get('persist_skills') else 'off'}")
+    print(f"Persistent skills: {'on' if raw.get('persist_skills', True) else 'off'}")
     print(f"Task logs: {'on' if raw.get('task_logs') else 'off'}")
     print(f"Project mounts: {len(mounts)}")
     for name, source, mode in mounts:

@@ -41,7 +41,7 @@ def old_settings(previous: bytes | None, config: Path) -> tuple[bool, str | None
     persist = raw.get("persist_home", False)
     secret = raw.get("vless_file")
     task_logs = raw.get("task_logs", True)
-    persist_skills = raw.get("persist_skills", False)
+    persist_skills = raw.get("persist_skills", True)
     if type(persist_skills) is not bool:
         raise ValueError("the existing persist_skills must be true or false")
     if type(task_logs) is not bool:

@@ -95,7 +95,7 @@ with tempfile.TemporaryDirectory() as temp:
         scope["state_root"] = lambda: root / "state"
         base = scope["profile_state"](config) / "skills"
         for persist in (False, True):
-            config.write_text(f"persist_skills=true\npersist_home={str(persist).lower()}\n")
+            config.write_text(f"persist_home={str(persist).lower()}\n")
             for tool, (folder, target) in destinations.items():
                 cmd = fn(config, tool, ["--version"])
                 shared = base / "shared/smoke/SKILL.md"
