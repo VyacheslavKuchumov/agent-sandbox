@@ -36,10 +36,13 @@ def read_existing(config: Path) -> bytes | None:
         return stream.read()
 
 
-def old_settings(previous: bytes | None, config: Path) -> tuple[bool, str | None]:
+def old_settings(previous: bytes | None, config: Path) -> tuple[bool, str | None, bool]:
     raw = tomllib.loads(previous.decode("utf-8")) if previous is not None else {}
     persist = raw.get("persist_home", False)
     secret = raw.get("vless_file")
+    task_logs = raw.get("task_logs", True)
+    if type(task_logs) is not bool:
+        raise ValueError("the existing task_logs must be true or false")
     if type(persist) is not bool:
         raise ValueError("the existing persist_home must be true or false")
     if secret is not None:
@@ -47,7 +50,7 @@ def old_settings(previous: bytes | None, config: Path) -> tuple[bool, str | None
             raise ValueError("the existing vless_file must be a non-empty path")
         if (config.parent / Path(secret).expanduser()).resolve() == config:
             raise ValueError("the VLESS URL must be stored outside the TOML")
-    return persist, secret
+    return persist, secret, task_logs
 
 
 def ordinary_matches(pattern: str, config: Path, secret: Path) -> bool:
@@ -109,14 +112,15 @@ def profiles(options: argparse.Namespace, config: Path,
 
 
 def render(profile: str, persist: bool, secret: str | None,
-           mounts: list[tuple[str, str, str]], domains: list[str]) -> bytes:
+           mounts: list[tuple[str, str, str]], domains: list[str], task_logs: bool) -> bytes:
     def quote(value: str) -> str:
         return json.dumps(value, ensure_ascii=False)
 
     lines = [f"# Agentbox preset: {profile}", 'network = "vpn"',
              'web = "all"' if profile == "dangerous-full-access" else 'web = "restricted"',
              f"allow_domains = [{', '.join(quote(d) for d in domains)}]",
-             f"persist_home = {'true' if persist else 'false'}"]
+             f"persist_home = {'true' if persist else 'false'}",
+             f"task_logs = {'true' if task_logs else 'false'}"]
     if secret is not None:
         lines.append(f"vless_file = {quote(secret)}")
     if any(name == "project" for name, _, _ in mounts):
@@ -155,9 +159,9 @@ def main() -> int:
     try:
         config = config_path(options.config)
         previous = read_existing(config)
-        persist, secret = old_settings(previous, config)
+        persist, secret, task_logs = old_settings(previous, config)
         mounts, domains = profiles(options, config, secret)
-        content = render(options.profile, persist, secret, mounts, domains)
+        content = render(options.profile, persist, secret, mounts, domains, task_logs)
         config.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
         stage = private_write(config, "new", content)
         try:

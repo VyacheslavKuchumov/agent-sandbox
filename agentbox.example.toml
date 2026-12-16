@@ -4,6 +4,7 @@ web = "restricted"        # restricted = provider hosts + allow_domains; all = a
 allow_domains = []        # exact names, ["*.example.com"], or ["*"] for all via VPN
 # vless_file = "~/.config/agent-sandbox/vless.url"  # chmod 600; default: secrets/vless.url in this repo
 persist_home = false      # true = independent persistent HOME for each CLI and config path
+task_logs = true          # per-run progress under this checkout's ignored tasks/
 # workdir = "project"     # defaults to /workspace; mount names appear as /workspace/<name>
 
 # [[mounts]]

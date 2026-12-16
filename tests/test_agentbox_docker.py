@@ -43,3 +43,37 @@ assert not Path('/var/run/docker.sock').exists()
     # Test the exact container arguments, swapping only the executable under test.
     subprocess.run([*cmd[:-1], "python3", "-c", script], check=True)
     assert (root / "project" / "can-write").read_text() == "yes"
+
+
+# Verify an actual Docker bind with an isolated AGY rule and writable journal.
+# Substitute the test command for the CLI; no login/real model is needed.
+with tempfile.TemporaryDirectory() as temp:
+    root = Path(temp)
+    config = root / "agentbox.toml"
+    for persist in (False, True):
+        config.write_text(f"task_logs=true\npersist_home={str(persist).lower()}\n")
+        fn = launcher["run_command"]
+        # Keep test logs and test HOME outside the checkout.
+        original = fn.__globals__["ROOT"]
+        original_state = fn.__globals__["state_root"]
+        try:
+            fn.__globals__["ROOT"] = root
+            fn.__globals__["state_root"] = lambda: root / "state"
+            cmd = fn(config, "agy", [])
+        finally:
+            fn.__globals__["ROOT"] = original
+            fn.__globals__["state_root"] = original_state
+        script = """
+import os
+from pathlib import Path
+p = Path('/task-log/status.md')
+p.write_text(p.read_text() + 'Docker wrote this update.')
+rule = Path('/home/agent/.gemini/config/rules/agentbox-task-journal.md')
+assert 'trigger: always_on' in rule.read_text()
+assert '/task-log/status.md' in rule.read_text()
+assert not os.access(rule, os.W_OK)
+"""
+        subprocess.run([*cmd[:-1], "python3", "-c", script], check=True)
+    logs = list((root / "tasks").glob("*/status.md"))
+    assert len(logs) == 2
+    assert all("Docker wrote this update." in p.read_text() for p in logs)

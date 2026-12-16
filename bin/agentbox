@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -10,6 +11,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -20,7 +22,25 @@ VPN_PROXY = "10.89.253.2:7890"
 VPN_SUBNET = "10.89.253.0/24"
 VPN_DRIVER_OPT = "com.docker.network.bridge.gateway_mode_ipv4"
 CONFIG_KEYS = {"network", "persist_home", "workdir", "mounts", "vless_file",
-               "web", "allow_domains"}
+               "web", "allow_domains", "task_logs"}
+JOURNAL_DIR = "/task-log"
+AGY_RULE = Path(".gemini/config/rules/agentbox-task-journal.md")
+JOURNAL_INSTRUCTIONS = (
+    "Keep a short progress journal in /task-log/status.md for this run. "
+    "When you begin a task, note the goal; after meaningful changes or checks, "
+    "append a concise update. Before finishing, record verification and remaining "
+    "work or blockers. Never include secrets, raw prompts, or full command output. "
+    "Use only the current run's /task-log/status.md."
+)
+NON_TASK_COMMANDS = {
+    "codex": {"login", "logout", "help", "completion", "mcp", "mcp-server",
+              "app-server", "debug", "features", "sandbox", "apply", "cloud",
+              "doctor", "update", "feedback", "full-reset"},
+    "omp": {"login", "logout", "auth", "auth-broker", "help", "config", "config-schema",
+            "models", "usage", "update", "install", "uninstall", "list", "remove"},
+    "agy-session": {"login", "logout", "auth", "help", "version", "config", "update",
+                    "settings", "preferences", "completion", "mcp", "doctor"},
+}
 PROVIDER_DOMAINS = (
     "api.openai.com", "auth.openai.com", "chatgpt.com", "ab.chatgpt.com",
     "openrouter.ai",
@@ -127,10 +147,18 @@ def valid_domain(value: object) -> bool:
     return value == "*" or bool(DOMAIN.fullmatch(value.removeprefix("*.")))
 
 
-def read_config(path: Path) -> tuple[str, bool, list[tuple[str, Path, str]], str | None, Path, tuple[str, ...]]:
-    raw = tomllib.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+def config_values(path: Path) -> dict:
+    return tomllib.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+
+
+def read_config(path: Path, *, raw: dict | None = None) -> tuple[str, bool, list[tuple[str, Path, str]], str | None, Path, tuple[str, ...]]:
+    if raw is None:
+        raw = config_values(path)
     if set(raw) - CONFIG_KEYS:
         fail("unknown config keys: " + ", ".join(sorted(set(raw) - CONFIG_KEYS)))
+    task_logs = raw.get("task_logs", False)
+    if type(task_logs) is not bool:
+        fail("task_logs must be true or false")
     network = raw.get("network", "off")
     if network not in ("off", "vpn"):
         fail("network must be 'off' or 'vpn'; there is no direct network mode")
@@ -168,6 +196,9 @@ def read_config(path: Path) -> tuple[str, bool, list[tuple[str, Path, str]], str
         for relative, resolved in candidates:
             try:
                 validate_mount(resolved, path, mode == "rw")
+                task_root = ROOT / "tasks"
+                if task_logs and (is_below(task_root, resolved) or is_below(resolved, task_root)):
+                    fail("a project mount cannot expose tasks/ while task_logs is enabled")
                 if (network == "vpn" or vless_file.exists()) and is_below(vless_file, resolved):
                     fail("the selected VLESS secret must not be visible in an agent mount")
             except ValueError:
@@ -262,8 +293,85 @@ def vpn_command(config: Path, action: str) -> tuple[list[str], dict[str, str]]:
     return cmd + actions[action], env
 
 
+def is_task_session(tool: str, args: list[str]) -> bool:
+    # Auth, help and version must never open a journal, even after global flags.
+    # A rare positional value with the same spelling is conservatively skipped.
+    no_task = NON_TASK_COMMANDS[TOOLS[tool]] | {"--help", "--version", "-h", "-V", "-v"}
+    return not any(arg in no_task for arg in args)
+
+
+def private_journal_dir(base: Path, uid: int) -> None:
+    if PATH_FIELD.search(str(base)):
+        fail(f"unsupported character in task journal path: {base}")
+    base.mkdir(mode=0o700, exist_ok=True)
+    if base.is_symlink() or base.resolve() != base or base.stat().st_uid != uid:
+        fail("tasks/ must be a local directory owned by the current user")
+    base.chmod(0o700)
+
+
+def create_task_journal(tool: str, uid: int) -> Path:
+    base = ROOT / "tasks"
+    private_journal_dir(base, uid)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    journal = Path(tempfile.mkdtemp(prefix=f"{stamp}-{tool}-", dir=base))
+    (journal / "status.md").write_text(
+        f"# Task progress ({tool})\n\n- Session started at {stamp}.\n", encoding="utf-8")
+    (journal / "status.md").chmod(0o600)
+    return journal
+
+
+def journal_instructions(tool: str, args: list[str], journal: Path, home: Path | None,
+                         cmd: list[str]) -> list[str]:
+    app = TOOLS[tool]
+    if app == "codex":
+        # Do not replace an explicitly supplied developer prompt. If the
+        # persistent CLI already has one, give the operator the journal hint.
+        configured = any(re.match(r"developer_instructions\s*=", a) for a in args)
+        if home is not None:
+            current = home / ".codex/config.toml"
+            if current.exists() or current.is_symlink():
+                try:
+                    configured |= (current.resolve() != current or not current.is_file()
+                                   or "developer_instructions" in config_values(current))
+                except (ValueError, OSError, RuntimeError):
+                    configured = True
+        if not configured:
+            return ["-c", "developer_instructions=" + json.dumps(JOURNAL_INSTRUCTIONS)]
+        print(f"agentbox: keeping existing Codex instructions; {JOURNAL_INSTRUCTIONS}",
+              file=sys.stderr)
+        return []
+    if app == "omp":
+        # Respect an explicitly chosen append prompt.
+        if not any(a.split("=", 1)[0] == "--append-system-prompt" for a in args):
+            return ["--append-system-prompt", JOURNAL_INSTRUCTIONS]
+    else:
+        if home is not None:
+            dest = home / AGY_RULE
+            if dest.resolve() != dest or (dest.exists() and
+                                          (not dest.is_file() or dest.stat().st_size != 0)):
+                print(f"agentbox: keeping existing agy rule; {JOURNAL_INSTRUCTIONS}", file=sys.stderr)
+                return []
+            # Docker normally creates nested bind destinations as root. Seed
+            # them as the owner so this mount leaves no root-owned settings.
+            dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            dest.touch(mode=0o600, exist_ok=True)
+        # Keep the rule outside the writable /task-log mount: a second
+        # writable alias of a read-only bind would defeat isolation.
+        rules = journal.parent / ".rules"
+        private_journal_dir(rules, os.getuid())
+        rule = rules / (journal.name + ".md")
+        rule.write_text("---\ntrigger: always_on\n---\n\n" + JOURNAL_INSTRUCTIONS + "\n",
+                        encoding="utf-8")
+        rule.chmod(0o600)
+        cmd.extend(["--mount", bind(rule, f"/home/agent/{AGY_RULE}", "ro")])
+        return []
+    print(f"agentbox: keeping existing OMP prompt; {JOURNAL_INSTRUCTIONS}", file=sys.stderr)
+    return []
+
+
 def run_command(config: Path, tool: str, args: list[str]) -> list[str]:
-    net, persist, mounts, workdir, secret, domains = read_config(config)
+    raw = config_values(config)
+    net, persist, mounts, workdir, secret, domains = read_config(config, raw=raw)
     if net == "vpn":
         verify_vpn_network(domains, secret)
     uid, gid = os.getuid(), os.getgid()
@@ -284,6 +392,7 @@ def run_command(config: Path, tool: str, args: list[str]) -> list[str]:
         address = (("socks5h://" if key == "ALL_PROXY" else "http://") + VPN_PROXY
                    if net == "vpn" and key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY") else "")
         cmd.extend(["--env", f"{key}={address}", "--env", f"{key.lower()}={address}"])
+    home = None
     if persist:
         profile = hashlib.sha256(os.fsencode(config)).hexdigest()[:20]
         home = state_root() / profile / TOOLS[tool]
@@ -301,7 +410,13 @@ def run_command(config: Path, tool: str, args: list[str]) -> list[str]:
     # Codex's nested namespace sandbox cannot start under default Docker
     # seccomp. Keep Codex's normal approvals and enforce isolation in Docker.
     codex_config = ["-c", 'sandbox_mode="danger-full-access"'] if tool == "codex" else []
-    return cmd + [image(), TOOLS[tool], *codex_config, *args]
+    journal_args = []
+    if raw.get("task_logs") and is_task_session(tool, args):
+        journal = create_task_journal(tool, uid)
+        cmd.extend(["--mount", bind(journal, JOURNAL_DIR, "rw")])
+        journal_args = journal_instructions(tool, args, journal, home, cmd)
+        print(f"agentbox: task journal: {journal / 'status.md'}", file=sys.stderr)
+    return cmd + [image(), TOOLS[tool], *codex_config, *journal_args, *args]
 
 
 def main() -> int:
