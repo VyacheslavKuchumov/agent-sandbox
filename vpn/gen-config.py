@@ -2,10 +2,9 @@
 """Build sing-box config from a vless:// URL.
 
 Reads:
-  /run/secrets/vless_url         — vless://uuid@host:port?params#name (first non-comment line)
-  /run/secrets/dashboard_secret  — Clash API secret
-  env AGENT_INBOUNDS             — "coder=10.88.1.2,infra=10.88.2.2,admin=10.88.3.2"
-  env CONTROLLER                 — "10.88.0.2:9090"
+  /run/secrets/vless_url         — vless://UUID@host:port?params (first non-comment line)
+  env AGENTBOX_PROXY_IP          — the proxy on the dedicated internal bridge
+  env AGENTBOX_DOMAIN_ALLOW      — exact/wildcard domains; empty allows all
 Writes:
   $RUN_DIR/config.json   — sing-box config (0600)
   $RUN_DIR/server.env    — SERVER_IP / SERVER_PORT for the kill switch firewall
@@ -160,27 +159,18 @@ def restriction_rules():
         if suffix:
             match["domain_regex"] = suffix
         rules.append(only_for(["in-agentbox"], match))
-    # WEB_ONLY_PORTS=web → in-web may only reach ports 80/443.
-    tags = [f"in-{n}" for n in filter(None, os.environ.get("WEB_ONLY_PORTS", "").split(","))]
-    if tags:
-        rules.append(only_for(tags, {"port": [80, 443]}))
-    # DOMAIN_ALLOW="mailgw=googleapis.com,google.com;keys=api.anthropic.com" → domain allow-lists.
-    for item in filter(None, os.environ.get("DOMAIN_ALLOW", "").split(";")):
-        name, domains = item.split("=", 1)
-        rules.append(only_for([f"in-{name}"], {"domain_suffix": domains.split(",")}))
+    if os.environ.get("WEB_ONLY_PORTS"):
+        rules.append(only_for(["in-agentbox"], {"port": [80, 443]}))
     return rules
 
 
 def main():
     outbound, server_ip, server_port = vless_outbound(read_secret("vless_url"))
-    dashboard = os.environ.get("DISABLE_DASHBOARD") != "1"
-    proxy_only = os.environ.get("AGENTBOX_PROXY_ONLY") == "1"
-
-    inbounds = [{"type": "mixed", "tag": "in-local", "listen": "127.0.0.1", "listen_port": PROXY_PORT}]
-    for item in filter(None, os.environ.get("AGENT_INBOUNDS", "").split(",")):
-        name, ip = item.split("=")
-        ipaddress.IPv4Address(ip)
-        inbounds.append({"type": "mixed", "tag": f"in-{name}", "listen": ip, "listen_port": PROXY_PORT})
+    proxy_ip = str(ipaddress.IPv4Address(os.environ.get("AGENTBOX_PROXY_IP", "10.89.253.2")))
+    inbounds = [
+        {"type": "mixed", "tag": "in-local", "listen": "127.0.0.1", "listen_port": PROXY_PORT},
+        {"type": "mixed", "tag": "in-agentbox", "listen": proxy_ip, "listen_port": PROXY_PORT},
+    ]
 
     config = {
         "log": {"level": os.environ.get("LOG_LEVEL", "info"), "timestamp": True},
@@ -192,22 +182,7 @@ def main():
         },
         "inbounds": inbounds,
         "outbounds": [outbound],
-        "route": {
-            "rules": (restriction_rules() if proxy_only else [
-                {"action": "sniff"},
-                {"protocol": "dns", "action": "hijack-dns"},
-                {"ip_version": 6, "action": "reject"},
-                *restriction_rules(),
-            ]),
-            "final": "proxy",
-        },
-        **({"experimental": {
-            "clash_api": {
-                "external_controller": os.environ.get("CONTROLLER", "0.0.0.0:9090"),
-                "external_ui": "/opt/zashboard",
-                "secret": read_secret("dashboard_secret"),
-            }
-        }} if dashboard else {}),
+        "route": {"rules": restriction_rules(), "final": "proxy"},
     }
 
     os.makedirs(RUN_DIR, exist_ok=True)

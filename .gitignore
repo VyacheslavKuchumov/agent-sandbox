@@ -1,9 +1,11 @@
-secrets/*
-!secrets/*.example
-agents/base/sbx-ca.crt
-web-outbox/*
-!web-outbox/README.md
+# Current local config, VLESS credentials and other private files.
+/agentbox.toml
+/.env
+/secrets/*
+!/secrets/*.example
 REPORT*.md
 
-# Local trusted configuration for the single-image launcher
-/agentbox.toml
+# Leave existing generated files ignored when updating an old checkout.
+/agents/base/sbx-ca.crt
+/web-outbox/*
+/proposals/*

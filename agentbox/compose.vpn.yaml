@@ -24,9 +24,7 @@ services:
     environment:
       AGENTBOX_UID: "${AGENTBOX_UID:?use bin/agentbox vpn up}"
       AGENTBOX_GID: "${AGENTBOX_GID:?use bin/agentbox vpn up}"
-      AGENT_INBOUNDS: "agentbox=10.89.253.2"
-      DISABLE_DASHBOARD: "1"
-      AGENTBOX_PROXY_ONLY: "1"
+      AGENTBOX_PROXY_IP: "10.89.253.2"
       LOG_LEVEL: "info"
       WEB_ONLY_PORTS: "${AGENTBOX_WEB_ONLY_PORTS:-}"
       AGENTBOX_DOMAIN_ALLOW: "${AGENTBOX_DOMAIN_ALLOW:-}"
