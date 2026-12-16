@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+"""Prepare a Linux/WSL Agentbox checkout and optionally sign in to Codex."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import shlex
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+LAUNCHER = ROOT / "bin/agentbox"
+
+
+def private_create(path, data):
+    try:
+        with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600),
+                       "w", encoding="utf-8") as file:
+            file.write(data)
+    except FileExistsError:
+        pass  # Never rewrite a config or secret, including on repeated setup.
+
+
+def capture(*args):
+    return subprocess.run(args, capture_output=True, text=True, timeout=15)
+
+
+def preflight():
+    if os.getuid() == 0:
+        raise ValueError("run as your regular user, without sudo")
+    engine = capture("docker", "info", "--format", "{{.ServerVersion}}")
+    if engine.returncode or not engine.stdout.strip():
+        raise ValueError("Docker Engine is unavailable; try 'docker info' in this WSL/Linux terminal")
+    version = re.match(r"^(\d+)", engine.stdout.strip())
+    if not version or int(version.group()) < 28:
+        raise ValueError("Docker Engine 28 or newer is required")
+    if capture("docker", "compose", "version", "--short").returncode:
+        raise ValueError("Docker Compose v2 is unavailable")
+
+
+def select_config(requested):
+    xdg = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config").expanduser()
+    default_dir = xdg / "agent-sandbox"
+    external = default_dir / "agentbox.toml"
+    local = ROOT / "agentbox.toml"
+    selected = requested or os.environ.get("AGENTBOX_CONFIG")
+    if selected:
+        config = Path(selected).expanduser().resolve()
+        if not config.is_file():
+            raise ValueError(f"selected config does not exist: {config}")
+        return config
+
+    if local.is_file() or external.is_file():
+        return (local if local.is_file() else external).resolve()
+
+    # Keep personal TOML next to the launcher, but keep the VLESS credential
+    # outside the checkout. The launcher binds state to the config's path.
+    secret = (default_dir / "vless.url").resolve()
+    if secret.is_relative_to(ROOT):
+        raise ValueError("use an XDG_CONFIG_HOME outside the Agentbox checkout for VLESS")
+    default_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    private_create(secret, "")
+    template = (ROOT / "agentbox.example.toml").read_text(encoding="utf-8")
+    template = template.replace('network = "off"', 'network = "vpn"', 1)
+    template = template.replace("persist_home = false", "persist_home = true", 1)
+    # Insert before any TOML tables (including examples that might be uncommented).
+    setting = "vless_file = " + json.dumps(str(secret), ensure_ascii=False) + "\n"
+    private_create(local, setting + template)
+    return local.resolve()
+
+
+def login_vless_ready(secret):
+    if not secret.is_file():
+        return False
+    if secret.stat().st_mode & 0o077:
+        raise ValueError(f"VLESS file must be private (chmod 600): {secret}")
+    with secret.open(encoding="utf-8") as file:
+        first = next((line.strip() for line in file if line.strip()), "")
+    if first and not first.startswith("vless://"):
+        raise ValueError(f"first non-empty line must be a VLESS URL: {secret}")
+    return bool(first)
+
+
+def run_setup(mode, requested):
+    preflight()
+    launcher = runpy.run_path(str(LAUNCHER))
+    config = select_config(requested)
+    print(f"Config: {config}", flush=True)
+    network, persist, _, _, secret, domains = launcher["read_config"](config)
+    command = [str(LAUNCHER), "--config", str(config)]
+
+    def invoke(*args):
+        return subprocess.run([*command, *args], check=True)
+
+    if mode == "codex":
+        if network != "vpn" or not persist:
+            raise ValueError('Codex setup needs network = "vpn" and persist_home = true; existing config was not changed')
+        if not login_vless_ready(secret):
+            raise ValueError(f"save your VLESS URL in the private file first: {secret}")
+
+    # Reuse an existing image. Updating it remains an explicit operation.
+    if capture("docker", "image", "inspect", launcher["image"]()).returncode:
+        invoke("build")
+
+    if mode == "prepare":
+        if network != "vpn" or not persist:
+            print("For Codex login, set network = \"vpn\" and persist_home = true in the selected config.")
+        if not login_vless_ready(secret):
+            print(f"Save your VLESS URL as the first non-empty line in this private file: {secret}")
+        display = ["bin/agentbox-setup"]
+        if requested:
+            display += ["--config", str(config)]
+        print("Then run: " + shlex.join([*display, "codex"]))
+        return 0
+
+    # Reuse a matching live gateway. Restart only through the launcher, which
+    # refuses to reconfigure a gateway with active or starting sessions.
+    try:
+        launcher["verify_vpn_network"](domains, secret)
+    except ValueError:
+        invoke("vpn", "up")
+    invoke("doctor", "--check-vpn")
+    status = subprocess.run([*command, "run", "codex", "login", "status"], check=False)
+    if status.returncode:
+        print("If needed, enable device code authentication in ChatGPT Security.", flush=True)
+        invoke("run", "codex", "login", "--device-auth")
+    invoke("run", "codex")
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path, help="existing trusted TOML (also honors AGENTBOX_CONFIG)")
+    parser.add_argument("mode", choices=("prepare", "codex"), nargs="?", default="prepare")
+    args = parser.parse_args()
+    try:
+        return run_setup(args.mode, args.config)
+    except subprocess.CalledProcessError as e:
+        return e.returncode if e.returncode > 0 else 128 - e.returncode
+    except (ValueError, OSError, subprocess.TimeoutExpired) as e:
+        print(f"agentbox-setup: {e}", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

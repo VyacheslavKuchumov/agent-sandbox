@@ -16,16 +16,39 @@
 Для записи в проект используется UID/GID текущего пользователя;
 конфигурации Docker с переназначением UID (например, rootless) здесь не проверены.
 
+Быстрый старт после установки Docker и Python:
+
 ```sh
 git clone https://github.com/VyacheslavKuchumov/agent-sandbox.git
 cd agent-sandbox
-install -d -m 700 ~/.config/agent-sandbox
-cp -n agentbox.example.toml ~/.config/agent-sandbox/agentbox.toml
-bin/agentbox build
-bin/agentbox run omp --version
-bin/agentbox run antigravity --version
-bin/agentbox run codex --version
+bin/agentbox-setup
 ```
+
+Скрипт проверяет Docker и собирает образ, если его нет. Для нового checkout
+он создаёт игнорируемый Git `agentbox.toml` рядом с README (VPN и сохранение
+логина включены), а закрытый файл `vless.url` создаёт отдельно, обычно в
+`~/.config/agent-sandbox/`. Вставь действующую VLESS-ссылку в файл,
+путь к которому напечатает скрипт. Существующий конфиг и VLESS-файл не
+перезаписываются. Порядок выбора: явный `--config`, `AGENTBOX_CONFIG`,
+локальный `agentbox.toml`, затем существующий конфиг в XDG.
+
+Потом запусти:
+
+```sh
+bin/agentbox-setup codex
+```
+
+Скрипт поднимет или переиспользует VPN-шлюз, проверит HTTPS через него
+и при необходимости предложит войти в ChatGPT по коду устройства. После
+этого откроет Codex в контейнере. Если ChatGPT попросит, включи
+[вход по коду устройства](https://learn.chatgpt.com/docs/auth#login-on-headless-devices)
+в настройках безопасности. Код и VLESS-ссылку никому не отправляй.
+
+Для прямых вызовов лаунчера с локальным TOML указывай тот же путь, например
+`bin/agentbox --config ./agentbox.toml run omp`. Сам лаунчер не выбирает
+локальный TOML автоматически. Для ручной установки см. [VPN](#vpn);
+без VPN можно собрать образ командой `bin/agentbox build` и проверить
+`bin/agentbox run codex --version`.
 
 Сборка скачивает CLI с сайтов поставщиков. Ограничения сети ниже
 действуют на **запуск**, а не на сборку. Codex зафиксирован в Dockerfile;
