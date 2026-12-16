@@ -95,7 +95,7 @@ class TaskJournalTests(unittest.TestCase):
                 mount = next(x for x in control if "dst=/home/agent," in x)
                 home = Path(mount.split("src=", 1)[1].split(",", 1)[0])
                 custom = home / rel
-                custom.parent.mkdir(parents=True)
+                custom.parent.mkdir(parents=True, exist_ok=True)
                 custom.write_text(original, encoding="utf-8")
                 cmd = self.launcher(self.config, tool, [])
                 self.assertEqual(custom.read_text(encoding="utf-8"), original)

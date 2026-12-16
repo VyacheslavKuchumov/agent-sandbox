@@ -49,7 +49,7 @@ class LauncherTests(unittest.TestCase):
         self.assertIn("--read-only", result)
         self.assertIn("--cap-drop=ALL", result)
         self.assertIn("--security-opt=no-new-privileges", result)
-        self.assertNotIn("--mount", result)
+        self.assertFalse(any("dst=/workspace/" in a for a in result))
         self.assertNotIn("--privileged", result)
         self.assertIn("HTTP_PROXY=", result)
         self.assertIn("--user", result)
@@ -122,7 +122,7 @@ class LauncherTests(unittest.TestCase):
         self.config.write_text("persist_home=true\n")
         other = self.options("run", "omp")
         state = self.root / "state" / "agent-sandbox"
-        homes = list(state.glob("*/*"))
+        homes = [p for p in state.glob("*/*") if p.name != "skills"]
         self.assertEqual(len(homes), 3)
         self.assertTrue(all(home.stat().st_mode & 0o777 == 0o700 for home in homes))
         mounts = [r[r.index("--mount") + 1] for r in (codex, omp, other)]
@@ -268,7 +268,7 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         result = json.loads(p.stdout)
         self.assertIn("/workspace/data", result)
-        mounted = [a for a in result if a.startswith("type=bind")]
+        mounted = [a for a in result if a.startswith("type=bind") and "dst=/workspace/" in a]
         self.assertEqual(len(mounted), 1)
         self.assertIn("dst=/workspace/data/notes", mounted[0])
         self.assertTrue(mounted[0].endswith("readonly"))
@@ -303,6 +303,56 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(result[0], "build")
         self.assertIn("OMP_REF=v19.4.1", result)
         self.assertEqual(Path(result[-1]), LAUNCHER.parent.parent / "agentbox")
+
+
+    def test_skill_store_by_default_is_shared_read_only_and_per_cli_writable(self):
+        result = self.call("skills")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        base = Path(result.stdout.strip())
+        self.assertTrue((base / "shared").is_dir())
+        private = {
+            "codex": [("codex", ".codex/skills")],
+            "agy": [("agy", ".gemini/config/skills")],
+            "antigravity": [("agy", ".gemini/config/skills")],
+            "omp": [("omp/skills", ".omp/agent/skills"), ("omp/managed", ".omp/agent/managed-skills")],
+        }
+        for tool, paths in private.items():
+            cmd = self.options("run", tool, "--version")
+            binds = [value for value in cmd if value.startswith("type=bind,")]
+            expected = [f"type=bind,src={base}/shared,dst=/home/agent/.agents/skills,"
+                        "bind-recursive=disabled,readonly"]
+            expected.extend(f"type=bind,src={base}/{src},dst=/home/agent/{dst},bind-recursive=disabled"
+                            for src, dst in paths)
+            self.assertEqual(binds, expected)
+            self.assertIn("none", cmd)
+            self.assertNotIn("/home/agent", [a.split("dst=")[-1].split(",")[0] for a in binds])
+        first = base
+        self.config = self.root / "other.toml"
+        self.config.write_text("persist_skills = true\n")
+        self.assertNotEqual(self.call("skills").stdout.strip(), str(first))
+
+    def test_skills_fail_closed_for_symlink_and_existing_home_skills(self):
+        self.config.write_text("persist_skills = true\npersist_home = true\n")
+        base = Path(self.call("skills").stdout.strip())
+        self.options("run", "codex", "--version")
+        target = base.parent / "codex/.codex/skills"
+        (target / "existing").mkdir()
+        self.assertIn("existing skills at", self.call("run", "codex", "--version").stderr)
+        shared = base / "shared"
+        shared.rmdir()
+        shared.symlink_to(self.reference, target_is_directory=True)
+        self.assertIn("non-symlink", self.call("run", "omp", "--version").stderr)
+
+    def test_skill_store_can_be_disabled_and_does_not_expose_vless(self):
+        self.config.write_text("persist_skills = false\n")
+        self.assertIn("skill storage is disabled", self.call("skills").stderr)
+        self.assertNotIn("--mount", self.options("run", "codex", "--version"))
+        self.config.write_text("persist_skills = true\n")
+        base = Path(self.call("skills").stdout.strip())
+        secret = base / "codex/secret.url"
+        secret.touch(mode=0o600)
+        self.config.write_text("persist_skills = true\nvless_file = " + json.dumps(str(secret)) + "\n")
+        self.assertIn("outside the skill store", self.call("run", "codex", "--version").stderr)
 
 
 class DoctorTests(unittest.TestCase):
