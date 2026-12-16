@@ -112,6 +112,26 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertIn("could not check VPN sessions", result.stderr)
 
+    def test_home_defaults_to_persistent_but_false_uses_tmpfs(self):
+        for config in ("", None):
+            with self.subTest(config_exists=config is not None):
+                if config is None:
+                    default = subprocess.run(
+                        [str(LAUNCHER), "run", "codex", "login", "status"],
+                        env=self.env | {"XDG_CONFIG_HOME": str(self.root / "xdg-config")},
+                        capture_output=True, text=True, check=True,
+                    )
+                    result = json.loads(default.stdout)
+                else:
+                    self.config.write_text(config)
+                    result = self.options("run", "codex", "login", "status")
+                self.assertTrue(any("dst=/home/agent," in arg for arg in result))
+                self.assertFalse(any(arg.startswith("/home/agent:") for arg in result))
+        self.config.write_text("persist_home = false\n")
+        result = self.options("run", "codex", "login", "status")
+        self.assertFalse(any("dst=/home/agent," in arg for arg in result))
+        self.assertTrue(any(arg.startswith("/home/agent:") for arg in result))
+
     def test_persistent_homes_do_not_cross_tools_or_configs(self):
         self.config.write_text("persist_home=true\n")
         codex = self.options("run", "codex", "login", "--device-auth")
@@ -318,14 +338,13 @@ class LauncherTests(unittest.TestCase):
         }
         for tool, paths in private.items():
             cmd = self.options("run", tool, "--version")
-            binds = [value for value in cmd if value.startswith("type=bind,")]
+            binds = [value for value in cmd if "dst=/home/agent/" in value]
             expected = [f"type=bind,src={base}/shared,dst=/home/agent/.agents/skills,"
                         "bind-recursive=disabled,readonly"]
             expected.extend(f"type=bind,src={base}/{src},dst=/home/agent/{dst},bind-recursive=disabled"
                             for src, dst in paths)
             self.assertEqual(binds, expected)
             self.assertIn("none", cmd)
-            self.assertNotIn("/home/agent", [a.split("dst=")[-1].split(",")[0] for a in binds])
         first = base
         self.config = self.root / "other.toml"
         self.config.write_text("persist_skills = true\n")
@@ -344,7 +363,7 @@ class LauncherTests(unittest.TestCase):
         self.assertIn("non-symlink", self.call("run", "omp", "--version").stderr)
 
     def test_skill_store_can_be_disabled_and_does_not_expose_vless(self):
-        self.config.write_text("persist_skills = false\n")
+        self.config.write_text("persist_skills = false\npersist_home = false\n")
         self.assertIn("skill storage is disabled", self.call("skills").stderr)
         self.assertNotIn("--mount", self.options("run", "codex", "--version"))
         self.config.write_text("persist_skills = true\n")

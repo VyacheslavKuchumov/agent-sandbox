@@ -38,7 +38,7 @@ def read_existing(config: Path) -> bytes | None:
 
 def old_settings(previous: bytes | None, config: Path) -> tuple[bool, str | None, bool, bool]:
     raw = tomllib.loads(previous.decode("utf-8")) if previous is not None else {}
-    persist = raw.get("persist_home", False)
+    persist = raw.get("persist_home", True)
     secret = raw.get("vless_file")
     task_logs = raw.get("task_logs", True)
     persist_skills = raw.get("persist_skills", True)

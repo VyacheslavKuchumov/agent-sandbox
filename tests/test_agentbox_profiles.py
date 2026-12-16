@@ -56,8 +56,14 @@ class ProfileTests(unittest.TestCase):
         self.assertNotIn("mounts", data)
         self.assertTrue(data["task_logs"])
         self.assertTrue(data["persist_skills"])
+        self.assertTrue(data["persist_home"])
         self.assertEqual(stat.S_IMODE(self.config.stat().st_mode), 0o600)
         self.assertEqual(self.backups(), [])
+
+    def test_profile_preserves_explicit_ephemeral_home(self):
+        self.config.write_text("persist_home = false\n")
+        self.ok("strict")
+        self.assertFalse(self.current()["persist_home"])
 
     def test_private_backup_and_existing_auth_settings(self):
         old = b'# Original settings\npersist_home = true\nvless_file = "my.vless"\ntask_logs = false\npersist_skills = false\n'
