@@ -432,6 +432,73 @@ def run_command(config: Path, tool: str, args: list[str]) -> list[str]:
     return cmd + [image(), TOOLS[tool], *codex_config, *journal_args, *args]
 
 
+
+def doctor(config: Path, check_vpn: bool) -> int:
+    """Inspect settings without launching an agent or recreating the gateway."""
+    raw = config_values(config)
+    network, persist, mounts, workdir, secret, domains = read_config(config, raw=raw)
+    kernel = os.uname().release
+    print(f"Host: {'WSL (check WSL 2)' if 'microsoft' in kernel.casefold() else 'Linux'}")
+    print(f"Config: {'valid' if config.is_file() else 'defaults (no config file)'}")
+    print(f"Workdir: /workspace{('/' + workdir) if workdir else ''}")
+    print(f"Persistent CLI home: {'on' if persist else 'off'}")
+    print(f"Task logs: {'on' if raw.get('task_logs') else 'off'}")
+    print(f"Project mounts: {len(mounts)}")
+    for name, source, mode in mounts:
+        # Escape control characters from host-side filenames in terminal output.
+        print(f"  {mode} {str(source)!r} -> /workspace/{name}")
+    policy = f"restricted ({len(domains)} host patterns)" if domains else "all TCP"
+    print(f"Network: {'off' if network == 'off' else 'VPN only, ' + policy}")
+    if check_vpn and network != "vpn":
+        fail("--check-vpn requires network = 'vpn'")
+
+    def docker_probe(*args: str, deadline: int = 8) -> subprocess.CompletedProcess:
+        try:
+            return subprocess.run(["docker", *args], capture_output=True, text=True,
+                                  check=False, timeout=deadline)
+        except subprocess.TimeoutExpired:
+            fail("Docker diagnostic timed out; check the engine and active Docker context")
+
+    server = docker_probe("info", "--format", "{{.ServerVersion}}")
+    if server.returncode or not server.stdout.strip():
+        fail("Docker engine unavailable; check the active context and your Docker permissions")
+    version = server.stdout.strip()
+    print(f"Docker engine: {version}")
+    match = re.match(r"^(\d+)\.", version)
+    if match and int(match.group(1)) < 28:
+        fail("Agentbox requires Docker Engine 28 or newer")
+    if os.getuid() == 0:
+        fail("run agentbox as your regular user, without sudo")
+    if network == "off":
+        return 0
+    compose = docker_probe("compose", "version", "--short")
+    if compose.returncode:
+        fail("Docker Compose v2 is unavailable")
+    print(f"Docker Compose: {compose.stdout.strip()}")
+    if not secret.is_file() or secret.stat().st_mode & 0o077:
+        fail("vless_file must be an existing private file (chmod 600)")
+    verify_vpn_network(domains, secret)
+    print("VPN gateway: running; internal network and configured policy match")
+    if not check_vpn:
+        print("End-to-end HTTPS: not checked (use doctor --check-vpn)")
+        return 0
+
+    # No host binds, no persistent HOME, no credentials. Curl uses only the
+    # sandbox gateway, not inherited proxy preferences or a local curl config.
+    result = docker_probe(
+        "run", "--rm", "--pull=never", "--read-only", "--cap-drop=ALL",
+        "--security-opt=no-new-privileges", "--pids-limit=64",
+        "--user", f"{os.getuid()}:{os.getgid()}", "--network", VPN_NETWORK,
+        "--dns", "127.0.0.1", "--entrypoint", "curl", image(),
+        "--disable", "--silent", "--head", "--max-time", "10",
+        "--proxy", f"http://{VPN_PROXY}", "--noproxy", "",
+        "https://api.openai.com/", deadline=20,
+    )
+    if result.returncode:
+        fail("HTTPS through the gateway failed; check the image (agentbox build), tunnel and provider")
+    print("End-to-end HTTPS: reachable through the VPN proxy (no login or model request)")
+    return 0
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, help="trusted TOML config file")
@@ -439,6 +506,9 @@ def main() -> int:
     b = sub.add_parser("build", help="build the shared image")
     b.add_argument("--codex-version")
     b.add_argument("--omp-ref")
+    d = sub.add_parser("doctor", help="inspect effective settings and VPN readiness")
+    d.add_argument("--check-vpn", action="store_true",
+                   help="make one unauthenticated HTTPS HEAD request through the configured VPN")
     v = sub.add_parser("vpn", help="manage the dedicated VPN gateway")
     v.add_argument("vpn_action", choices=("up", "status", "logs", "stop", "down"))
     r = sub.add_parser("run", help="run a CLI; trailing arguments go to that CLI")
@@ -466,6 +536,8 @@ def main() -> int:
             config = Path(local_config or default).expanduser().resolve()
             if local_config and not config.is_file():
                 fail(f"config file does not exist: {config}")
+            if options.action == "doctor":
+                return doctor(config, options.check_vpn)
             if options.action == "vpn":
                 cmd, env = vpn_command(config, options.vpn_action)
             else:

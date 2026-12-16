@@ -1,4 +1,6 @@
 """Launcher tests do not require a Docker daemon."""
+import contextlib
+import io
 import json
 from pathlib import Path
 import os
@@ -277,6 +279,70 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(result[0], "build")
         self.assertIn("OMP_REF=v19.4.1", result)
         self.assertEqual(Path(result[-1]), LAUNCHER.parent.parent / "agentbox")
+
+
+class DoctorTests(unittest.TestCase):
+    def setUp(self):
+        self.doctor = runpy.run_path(str(LAUNCHER))["doctor"]
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.config = self.root / "agentbox.toml"
+        self.secret = self.root / "private-vless"
+        self.secret.write_text("test-only-secret")
+        self.secret.chmod(0o600)
+        self.config.touch()
+        self.commands = []
+
+    def fake_docker(self, args, **kwargs):
+        self.commands.append(args)
+        result = {("info",): "28.1.1", ("compose",): "2.39.1"}.get(tuple(args[1:2]), "")
+        return subprocess.CompletedProcess(args, 0, stdout=result, stderr="")
+
+    def run_doctor(self, probe):
+        output = io.StringIO()
+        with (contextlib.redirect_stdout(output),
+              patch("os.getuid", return_value=1000),
+              patch("os.getgid", return_value=1000),
+              patch("subprocess.run", side_effect=self.fake_docker),
+              patch.dict(self.doctor.__globals__, {"verify_vpn_network": lambda *args: None})):
+            self.assertEqual(self.doctor(self.config, probe), 0)
+        return output.getvalue()
+
+    def test_offline_reports_mounts_without_running_container(self):
+        project = self.root / "project"
+        project.mkdir()
+        self.config.write_text('[[mounts]]\nname="source"\npath="project"\nmode="ro"\n')
+        output = self.run_doctor(False)
+        self.assertIn("Network: off", output)
+        self.assertIn("ro " + repr(str(project)) + " -> /workspace/source", output)
+        self.assertEqual([x[1] for x in self.commands], ["info"])
+
+    def test_vpn_default_does_not_send_probe(self):
+        self.config.write_text('network="vpn"\nvless_file="private-vless"\n')
+        output = self.run_doctor(False)
+        self.assertIn("End-to-end HTTPS: not checked", output)
+        self.assertNotIn("private-vless", output)
+        self.assertEqual([x[1] for x in self.commands], ["info", "compose"])
+
+    def test_opt_in_vpn_probe_uses_proxy_without_host_binds(self):
+        self.config.write_text('network="vpn"\nvless_file="private-vless"\n')
+        output = self.run_doctor(True)
+        command = self.commands[-1]
+        self.assertIn("reachable through the VPN proxy", output)
+        self.assertEqual(command[:2], ["docker", "run"])
+        self.assertEqual(command[command.index("--network") + 1], "agentbox-vpn-agents")
+        self.assertIn("--pull=never", command)
+        self.assertIn("http://10.89.253.2:7890", command)
+        self.assertEqual(command[-1], "https://api.openai.com/")
+        self.assertNotIn("--mount", command)
+        self.assertNotIn("--volume", command)
+        self.assertNotIn("test-only-secret", repr(command))
+
+    def test_opt_in_vpn_probe_refuses_offline_config(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(ValueError, "requires network"):
+                self.doctor(self.config, True)
 
 
 if __name__ == "__main__":
