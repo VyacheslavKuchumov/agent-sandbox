@@ -13,6 +13,7 @@ Writes:
 import ipaddress
 import json
 import os
+import re
 import socket
 import sys
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -146,7 +147,19 @@ def restriction_rules():
     # Agentbox uses the explicit CONNECT/SOCKS hostname, not a sniffed TLS SNI.
     agentbox = os.environ.get("AGENTBOX_DOMAIN_ALLOW", "")
     if agentbox:
-        rules.append(only_for(["in-agentbox"], {"domain": agentbox.split(",")}))
+        exact, suffix = [], []
+        for pattern in agentbox.split(","):
+            if pattern.startswith("*."):
+                # Match child domains only, not the apex or a lookalike suffix.
+                suffix.append(r"(?i)^(?:[a-z0-9-]+\.)+" + re.escape(pattern[2:]) + r"$")
+            else:
+                exact.append(pattern)
+        match = {}
+        if exact:
+            match["domain"] = exact
+        if suffix:
+            match["domain_regex"] = suffix
+        rules.append(only_for(["in-agentbox"], match))
     # WEB_ONLY_PORTS=web → in-web may only reach ports 80/443.
     tags = [f"in-{n}" for n in filter(None, os.environ.get("WEB_ONLY_PORTS", "").split(","))]
     if tags:
@@ -180,8 +193,7 @@ def main():
         "inbounds": inbounds,
         "outbounds": [outbound],
         "route": {
-            "rules": ([{"ip_version": 6, "action": "reject"}, *restriction_rules()]
-                      if proxy_only else [
+            "rules": (restriction_rules() if proxy_only else [
                 {"action": "sniff"},
                 {"protocol": "dns", "action": "hijack-dns"},
                 {"ip_version": 6, "action": "reject"},

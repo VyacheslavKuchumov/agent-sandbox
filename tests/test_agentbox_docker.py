@@ -10,12 +10,15 @@ launcher = runpy.run_path(str(ROOT / "bin/agentbox"))
 with tempfile.TemporaryDirectory() as temp:
     root = Path(temp)
     (root / "reference").mkdir()
+    (root / "ref-child").mkdir()
+    (root / "ref-child" / "glob-file").write_text("yes")
     (root / "project").mkdir()
     (root / "reference" / "can-read").write_text("yes")
     config = root / "agentbox.toml"
     config.write_text('workdir="project"\n'
                       '[[mounts]]\nname="project"\npath="project"\nmode="rw"\n'
-                      '[[mounts]]\nname="reference"\npath="reference"\nmode="ro"\n')
+                      '[[mounts]]\nname="reference"\npath="reference"\nmode="ro"\n'
+                      '[[mounts]]\nname="group"\npath="ref-*"\nmode="ro"\n')
     cmd = launcher["run_command"](config, "omp", [])
     script = """
 import os, socket
@@ -34,6 +37,7 @@ except OSError as e:
 else:
     raise AssertionError('read-only mount is writable')
 assert [name for _, name in socket.if_nameindex()] == ['lo']
+assert Path('/workspace/group/ref-child/glob-file').read_text() == "yes"
 assert not Path('/var/run/docker.sock').exists()
 """
     # Test the exact container arguments, swapping only the executable under test.

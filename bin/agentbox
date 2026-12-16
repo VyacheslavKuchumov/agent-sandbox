@@ -34,7 +34,14 @@ DOMAIN = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+"
                     r"(?:[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?)")
 DOCKER_PROXY_VARS = ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "FTP_PROXY")
 PROTECTED = ("/dev", "/etc", "/proc", "/sys", "/run", "/var/run", "/var/lib/docker",
-             "/var/lib/containers", "/root")
+             "/var/lib/containers", "/root", "/mnt/wsl", "/mnt/wslg")
+SYSTEM_ROOTS = {"/bin", "/boot", "/lib", "/lib64", "/opt", "/sbin", "/tmp", "/usr"}
+WINDOWS_SYSTEM = {"windows", "program files", "program files (x86)", "programdata",
+                  "$recycle.bin", "system volume information", "recovery",
+                  "windowsapps", "wpsystem", "perflogs"}
+WINDOWS_PROFILE_PRIVATE = {"appdata", ".ssh", ".gnupg", ".aws", ".docker", ".config"}
+GLOB_MAGIC = re.compile(r"[*?\[]")
+MAX_MOUNTS = 128
 PATH_FIELD = re.compile(r'[,\r\n"\x00]')
 NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}")
 
@@ -62,6 +69,15 @@ def validate_mount(path: Path, config: Path, writable: bool) -> None:
         fail(f"refusing broad mount: {path}")
     if path == Path("/mnt") or re.fullmatch(r"/mnt/[a-zA-Z]", str(path)):
         fail(f"mount a project directory, not an entire Windows drive: {path}")
+    if str(path) in SYSTEM_ROOTS:
+        fail(f"refusing system root: {path}")
+    if len(path.parts) >= 4 and path.parts[1] == "mnt" and re.fullmatch(r"[a-zA-Z]", path.parts[2]):
+        windows_parts = [part.casefold() for part in path.parts[3:]]
+        if windows_parts[0] in WINDOWS_SYSTEM or (
+            windows_parts[0] == "users" and
+            (len(windows_parts) < 3 or windows_parts[2] in WINDOWS_PROFILE_PRIVATE)
+        ):
+            fail(f"refusing Windows system or private profile directory: {path}")
     if any(is_below(path, parent) or is_below(parent, path) for parent in protected):
         fail(f"refusing system directory: {path}")
     credentials = [Path.home() / ".ssh", Path.home() / ".gnupg", Path.home() / ".aws",
@@ -77,6 +93,40 @@ def validate_mount(path: Path, config: Path, writable: bool) -> None:
         fail(f"mount is not an existing directory: {path}")
 
 
+def mount_candidates(source: str, config: Path) -> tuple[bool, list[tuple[str, Path]]]:
+    spec = config.parent / Path(source).expanduser()
+    parts = spec.parts
+    wildcard_at = next((i for i, p in enumerate(parts) if GLOB_MAGIC.search(p)), len(parts))
+    if wildcard_at == len(parts):
+        return False, [("", spec.resolve(strict=True))]
+    suffix = parts[wildcard_at:]
+    if any(p == ".." or "**" in p for p in suffix):
+        fail("mount wildcard supports *, ? and [] within one path component; no ** or ..")
+    base = Path(*parts[:wildcard_at]).resolve(strict=True)
+    found = []
+    for candidate in base.glob(str(Path(*suffix))):
+        rel = candidate.relative_to(base)
+        # Globs are for ordinary data directories. Do not select hidden
+        # entries or follow symlink paths into another tree.
+        if any(part.startswith(".") for part in rel.parts):
+            continue
+        try:
+            if not candidate.is_dir() or candidate.resolve(strict=True) != candidate:
+                continue
+        except (OSError, RuntimeError):
+            continue
+        found.append((rel.as_posix(), candidate))
+        if len(found) > MAX_MOUNTS:
+            fail(f"mount wildcard matches too many folders; limit is {MAX_MOUNTS}")
+    return True, sorted(found)
+
+
+def valid_domain(value: object) -> bool:
+    if not isinstance(value, str) or len(value) > 253:
+        return False
+    return value == "*" or bool(DOMAIN.fullmatch(value.removeprefix("*.")))
+
+
 def read_config(path: Path) -> tuple[str, bool, list[tuple[str, Path, str]], str | None, Path, tuple[str, ...]]:
     raw = tomllib.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
     if set(raw) - CONFIG_KEYS:
@@ -88,10 +138,10 @@ def read_config(path: Path) -> tuple[str, bool, list[tuple[str, Path, str]], str
     if web not in ("restricted", "all"):
         fail("web must be 'restricted' or 'all'")
     extras = raw.get("allow_domains", [])
-    if not isinstance(extras, list) or not all(isinstance(d, str) and DOMAIN.fullmatch(d)
-                                                for d in extras):
-        fail("allow_domains must be a list of lowercase domain names without URL or wildcard")
-    domains = tuple(sorted(set(PROVIDER_DOMAINS) | set(extras))) if web == "restricted" else ()
+    if not isinstance(extras, list) or not all(valid_domain(d) for d in extras):
+        fail("allow_domains accepts exact names, '*.example.com', or '*', without scheme or port")
+    domains = (tuple(sorted(set(PROVIDER_DOMAINS) | set(extras)))
+               if web == "restricted" and "*" not in extras else ())
     raw_vless = raw.get("vless_file", str(ROOT / "secrets/vless.url"))
     if not isinstance(raw_vless, str) or not raw_vless:
         fail("vless_file must be a non-empty path string")
@@ -113,12 +163,29 @@ def read_config(path: Path) -> tuple[str, bool, list[tuple[str, Path, str]], str
             fail(f"invalid or duplicate mount name: {name!r}")
         if mode not in ("ro", "rw") or not isinstance(source, str) or not source:
             fail("mount path must be a non-empty string and mode must be 'ro' or 'rw'")
-        resolved = (path.parent / Path(source).expanduser()).resolve(strict=True)
-        validate_mount(resolved, path, mode == "rw")
-        if (network == "vpn" or vless_file.exists()) and is_below(vless_file, resolved):
-            fail("the selected VLESS secret must not be visible in an agent mount")
+        is_glob, candidates = mount_candidates(source, path)
+        allowed, skipped = [], 0
+        for relative, resolved in candidates:
+            try:
+                validate_mount(resolved, path, mode == "rw")
+                if (network == "vpn" or vless_file.exists()) and is_below(vless_file, resolved):
+                    fail("the selected VLESS secret must not be visible in an agent mount")
+            except ValueError:
+                if not is_glob:
+                    raise
+                skipped += 1
+                continue
+            target = f"{name}/{relative}" if relative else name
+            allowed.append((target, resolved, mode))
+        if not allowed:
+            fail(f"mount wildcard matched no permitted folders: {source}")
+        if skipped:
+            print(f"agentbox: skipped {skipped} protected/invalid folders for {source}",
+                  file=sys.stderr)
         seen.add(name)
-        result.append((name, resolved, mode))
+        result.extend(allowed)
+        if len(result) > MAX_MOUNTS:
+            fail(f"too many directories selected; limit is {MAX_MOUNTS}")
     for _, readonly, mode in result:
         if mode == "ro" and any(w == "rw" and
                                (is_below(other, readonly) or is_below(readonly, other))
@@ -136,7 +203,8 @@ def bind(source: Path, destination: str, mode: str) -> str:
 
 
 def policy_digest(domains: tuple[str, ...], secret: Path) -> str:
-    return hashlib.sha256(os.fsencode(secret) + b"\0" + "\n".join(domains).encode()).hexdigest()
+    content = b"agentbox-policy-v2\0" + os.fsencode(secret) + b"\0" + "\n".join(domains).encode()
+    return hashlib.sha256(content).hexdigest()
 
 
 def verify_vpn_network(domains: tuple[str, ...], secret: Path) -> None:
@@ -185,10 +253,12 @@ def vpn_command(config: Path, action: str) -> tuple[list[str], dict[str, str]]:
         fail("vless_file must be an existing private file (chmod 600)")
     env = os.environ | {"AGENTBOX_VLESS_FILE": str(secret), "AGENTBOX_UID": str(uid),
                         "AGENTBOX_GID": str(gid), "AGENTBOX_POLICY": policy_digest(domains, secret),
-                        "AGENTBOX_DOMAIN_ALLOW": ",".join(domains)}
+                        "AGENTBOX_DOMAIN_ALLOW": ",".join(domains),
+                        "AGENTBOX_WEB_ONLY_PORTS": "agentbox" if domains else ""}
     cmd = ["docker", "compose", "--file", str(ROOT / "agentbox/compose.vpn.yaml")]
     actions = {"up": ["up", "--detach", "--build", "--force-recreate", "--wait", "--wait-timeout", "90"],
-               "status": ["ps", "vpn"], "stop": ["stop", "vpn"], "down": ["down"]}
+               "status": ["ps", "vpn"], "logs": ["logs", "--tail", "100", "vpn"],
+               "stop": ["stop", "vpn"], "down": ["down"]}
     return cmd + actions[action], env
 
 
@@ -242,7 +312,7 @@ def main() -> int:
     b.add_argument("--codex-version")
     b.add_argument("--omp-ref")
     v = sub.add_parser("vpn", help="manage the dedicated VPN gateway")
-    v.add_argument("vpn_action", choices=("up", "status", "stop", "down"))
+    v.add_argument("vpn_action", choices=("up", "status", "logs", "stop", "down"))
     r = sub.add_parser("run", help="run a CLI; trailing arguments go to that CLI")
     r.add_argument("tool", choices=TOOLS)
     r.add_argument("args", nargs=argparse.REMAINDER)

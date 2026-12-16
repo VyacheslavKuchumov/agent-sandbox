@@ -4,6 +4,7 @@ from pathlib import Path
 import os
 import pty
 import runpy
+import re
 from unittest.mock import patch
 import subprocess
 import tempfile
@@ -147,7 +148,7 @@ class LauncherTests(unittest.TestCase):
                                      "AGENTBOX_PROXY_ONLY": "1",
                                      "AGENT_INBOUNDS": "agentbox=10.89.253.2",
                                      "WEB_ONLY_PORTS": "agentbox",
-                                     "AGENTBOX_DOMAIN_ALLOW": "api.openai.com,example.test"}):
+                                     "AGENTBOX_DOMAIN_ALLOW": "api.openai.com,example.test,*.wild.test"}):
             build = runpy.run_path(str(src))["main"]
             build.__globals__["read_secret"] = lambda _: (
                 "vless://a41e43b7-dc43-4fd8-89e7-e5992d10a101@192.0.2.1:443")
@@ -159,8 +160,13 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(config["route"]["final"], "proxy")
         self.assertNotIn("sniff", {r["action"] for r in config["route"]["rules"]})
         rules = [r for r in config["route"]["rules"] if r.get("type") == "logical"]
-        self.assertIn({"domain": ["api.openai.com", "example.test"], "invert": True},
-                      rules[0]["rules"])
+        match = rules[0]["rules"][1]
+        self.assertEqual(match["domain"], ["api.openai.com", "example.test"])
+        self.assertTrue(match["invert"])
+        wildcard = match["domain_regex"][0]
+        self.assertIsNotNone(re.fullmatch(wildcard, "a.b.wild.test"))
+        self.assertIsNone(re.fullmatch(wildcard, "wild.test"))
+        self.assertIsNone(re.fullmatch(wildcard, "a.badwild.test"))
         self.assertIn({"port": [80, 443], "invert": True}, rules[1]["rules"])
 
     def test_herdr_hint_exists_only_on_host_terminal_process(self):
@@ -180,6 +186,52 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(agent, "agy")
         self.assertIn("--tty", args)
         self.assertFalse(any(arg.startswith("HERDR_AGENT") for arg in args))
+
+    def test_glob_mounts_skip_private_dotdirs_symlinks_and_vless(self):
+        leaf = self.root / "shared"
+        leaf.mkdir()
+        (leaf / "notes").mkdir()
+        (leaf / ".ssh").mkdir()
+        (leaf / "symlink").symlink_to(self.reference)
+        private = leaf / "private"
+        private.mkdir()
+        (private / "vless.url").touch()
+        (leaf / "plain.txt").touch()
+        self.config.write_text('vless_file="shared/private/vless.url"\nworkdir="data"\n'
+                               '[[mounts]]\nname="data"\npath="shared/*"\nmode="ro"\n')
+        p = self.call("run", "omp")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        result = json.loads(p.stdout)
+        self.assertIn("/workspace/data", result)
+        mounted = [a for a in result if a.startswith("type=bind")]
+        self.assertEqual(len(mounted), 1)
+        self.assertIn("dst=/workspace/data/notes", mounted[0])
+        self.assertTrue(mounted[0].endswith("readonly"))
+
+    def test_glob_applies_windows_syntax_and_refuses_recursive_pattern(self):
+        launcher = runpy.run_path(str(LAUNCHER))
+        for letter in ("c", "d"):
+            (self.root / "mnt" / letter / "Projects").mkdir(parents=True)
+        glob, candidates = launcher["mount_candidates"]("mnt/[a-z]/*", self.config)
+        self.assertTrue(glob)
+        self.assertEqual([name for name, _ in candidates], ["c/Projects", "d/Projects"])
+        with self.assertRaisesRegex(ValueError, r"no \*\*"):
+            launcher["mount_candidates"]("mnt/**/Projects", self.config)
+
+    def test_wide_network_is_explicit_and_never_uses_direct_egress(self):
+        launcher = runpy.run_path(str(LAUNCHER))
+        for setting in ('allow_domains=["*"]', 'web="all"'):
+            self.config.write_text('network="vpn"\n' + setting + '\n')
+            net, _, _, _, _, domains = launcher["read_config"](self.config)
+            self.assertEqual(net, "vpn")
+            self.assertEqual(domains, ())
+            cmd, env = launcher["vpn_command"](self.config, "logs")
+            self.assertEqual(cmd[-4:], ["logs", "--tail", "100", "vpn"])
+            self.assertEqual(env["AGENTBOX_WEB_ONLY_PORTS"], "")
+        self.config.write_text('network="vpn"\nallow_domains=["*.example.test"]\n')
+        _, env = launcher["vpn_command"](self.config, "status")
+        self.assertIn("*.example.test", env["AGENTBOX_DOMAIN_ALLOW"].split(","))
+        self.assertEqual(env["AGENTBOX_WEB_ONLY_PORTS"], "agentbox")
 
     def test_build_context_excludes_legacy_secrets(self):
         result = self.options("build", "--omp-ref", "v19.4.1")
