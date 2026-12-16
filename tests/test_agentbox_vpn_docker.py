@@ -55,6 +55,17 @@ with tempfile.TemporaryDirectory() as temp:
                "--entrypoint", "sing-box", IMAGE, "run", "-c", "/server.json")
         docker(*compose[1:], "up", "-d", "--wait", "--wait-timeout", "35", "vpn", env=env)
         cmd = launcher["run_command"](config, "omp", [])[:-1]
+        launch = [str(ROOT / "bin/agentbox"), "--config", str(config)]
+        subprocess.run([*launch, "run", "omp", "--version"], check=True)
+        # A harmless created reservation must block replacement before attach.
+        reserved = docker("create", "--label", launcher["VPN_SESSION_LABEL"],
+                          "--network", launcher["VPN_NETWORK"], launcher["image"](),
+                          "true", capture_output=True, text=True).stdout.strip()
+        try:
+            blocked = subprocess.run([*launch, "vpn", "up"], capture_output=True, text=True)
+            assert blocked.returncode == 2 and "active or starting" in blocked.stderr, blocked.stderr
+        finally:
+            docker("rm", reserved)
         target_ip = docker("inspect", "-f",
                            "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}",
                            HTTP, capture_output=True, text=True).stdout.strip()

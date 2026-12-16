@@ -25,10 +25,11 @@ class LauncherTests(unittest.TestCase):
         self.project.mkdir()
         self.reference.mkdir()
         fake = self.root / "docker"
-        fake.write_text("#!/usr/bin/env python3\nimport json,os,sys\na=sys.argv[1:]\nif os.environ.get('TEST_TERMINAL_RECORD'):\n with open(os.environ['TEST_TERMINAL_RECORD'], 'w') as f: json.dump([a, os.environ.get('HERDR_AGENT')], f)\nif a[:2] == ['network','inspect']:\n print(os.environ.get('TEST_NETWORK','[]'))\nelif a[:3] == ['inspect','--type','container']:\n print(os.environ.get('TEST_GATEWAY','[]'))\nelse:\n print(json.dumps(a))\n")
+        fake.write_text("#!/usr/bin/env python3\nimport fcntl,json,os,sys\na=sys.argv[1:]\nif os.environ.get('TEST_TERMINAL_RECORD'):\n with open(os.environ['TEST_TERMINAL_RECORD'], 'w') as f: json.dump([a, os.environ.get('HERDR_AGENT')], f)\nif a[:2] == ['network','inspect']:\n print(os.environ.get('TEST_NETWORK','[]'))\nelif a[:3] == ['inspect','--type','container']:\n print(os.environ.get('TEST_GATEWAY','[]'))\nelif a[:1] == ['create']:\n with open(f'/tmp/agentbox-vpn-lifecycle-{os.getuid()}.lock', 'rb') as lock:\n  try:\n   fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)\n  except BlockingIOError:\n   pass\n  else:\n   raise RuntimeError('VPN container created without the lifecycle lock')\n with open(os.environ['TEST_VPN_CREATE_RECORD'], 'w') as f: json.dump(a, f)\n print('a'*64)\nelif a[:1] == ['start']:\n with open(f'/tmp/agentbox-vpn-lifecycle-{os.getuid()}.lock', 'rb') as lock:\n  fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)\n with open(os.environ['TEST_VPN_CREATE_RECORD']) as f: print(f.read())\nelif a[:1] == ['ps']:\n if os.environ.get('TEST_DOCKER_PS_FAIL'):\n  sys.exit(1)\n print(os.environ.get('TEST_VPN_RESERVED' if '--all' in a else 'TEST_VPN_PEERS', ''), end='')\nelse:\n print(json.dumps(a))\n")
         fake.chmod(0o755)
         self.env = os.environ | {"PATH": f"{self.root}:{os.environ['PATH']}",
-                                 "XDG_STATE_HOME": str(self.root / "state")}
+                                 "XDG_STATE_HOME": str(self.root / "state"),
+                                 "TEST_VPN_CREATE_RECORD": str(self.root / "vpn-create.json")}
 
     def call(self, *args):
         return subprocess.run([str(LAUNCHER), "--config", str(self.config), *args],
@@ -73,6 +74,7 @@ class LauncherTests(unittest.TestCase):
                                '[[mounts]]\nname="reference"\npath="reference"\nmode="ro"\n')
         result = self.options("run", "agy", "--", "--version")
         self.assertEqual(result[-2:], ["agy-session", "--version"])
+        self.assertEqual(result[:3], ["create", "--label", "io.agentbox.vpn-session=1"])
         self.assertIn("agentbox-vpn-agents", result)
         self.assertIn("HTTPS_PROXY=http://10.89.253.2:7890", result)
         self.assertNotIn("bridge", result)
@@ -85,6 +87,28 @@ class LauncherTests(unittest.TestCase):
                       "bind-recursive=disabled", result)
         self.assertIn(f"type=bind,src={self.reference},dst=/workspace/reference,"
                       "bind-recursive=disabled,readonly", result)
+
+    def test_gateway_reconfiguration_refuses_active_or_starting_sessions(self):
+        secret = self.root / "vless"
+        secret.touch(mode=0o600)
+        self.config.write_text('network="vpn"\nvless_file="vless"\n')
+        self.env["TEST_VPN_PEERS"] = "gateway agentbox-vpn vpn\n"
+        self.assertIn("--force-recreate", self.options("vpn", "up"))
+        self.env["TEST_VPN_RESERVED"] = "starting-container\n"
+        for action in ("up", "down"):
+            result = self.call("vpn", action)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("active or starting", result.stderr)
+        self.assertEqual(self.options("vpn", "stop")[-2:], ["stop", "vpn"])
+        del self.env["TEST_VPN_RESERVED"]
+        self.env["TEST_VPN_PEERS"] += "legacy-container  \n"
+        result = self.call("vpn", "up")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("active or starting", result.stderr)
+        self.env["TEST_DOCKER_PS_FAIL"] = "1"
+        result = self.call("vpn", "down")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("could not check VPN sessions", result.stderr)
 
     def test_persistent_homes_do_not_cross_tools_or_configs(self):
         self.config.write_text("persist_home=true\n")
