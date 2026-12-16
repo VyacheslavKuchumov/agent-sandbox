@@ -39,12 +39,13 @@ class UpdateTests(unittest.TestCase):
                         UPDATE["latest_codex"]()
 
     def test_rebuild_uses_staging_and_keeps_running_containers(self):
-        result = subprocess.CompletedProcess([], 0)
+        image_id = "sha256:" + "a" * 64
+        result = subprocess.CompletedProcess([], 0, stdout=image_id + "\n")
         with patch("os.getuid", return_value=1001), patch("os.getgid", return_value=123), \
                 patch("subprocess.run", return_value=result) as docker, \
                 contextlib.redirect_stdout(io.StringIO()) as out:
             UPDATE["refresh_image"]("1.2.3")
-        build, retag, cleanup = [call.args[0] for call in docker.call_args_list]
+        build, inspect, remember, retag, cleanup = [call.args[0] for call in docker.call_args_list]
         self.assertEqual(build[:4], ["docker", "build", "--pull", "--no-cache"])
         self.assertIn("CODEX_VERSION=1.2.3", build)
         self.assertIn("AGENT_UID=1001", build)
@@ -52,6 +53,8 @@ class UpdateTests(unittest.TestCase):
         target = "agent-sandbox-cli:1001-123"
         stage = build[build.index("--tag") + 1]
         self.assertNotEqual(stage, target)
+        self.assertEqual(inspect[-1], f"reference={target}")
+        self.assertEqual(remember, ["docker", "image", "tag", image_id, f"{target}-previous"])
         self.assertEqual(retag, ["docker", "image", "tag", stage, target])
         self.assertEqual(cleanup, ["docker", "image", "rm", stage])
         self.assertIn("running containers", out.getvalue())
@@ -64,7 +67,74 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(docker.call_count, 1)
         self.assertNotIn("Updated", out)
-        self.assertIn("previous image tag is unchanged", err)
+        self.assertIn("active CLI image tag is unchanged", err)
+
+    def test_first_update_keeps_no_previous_tag(self):
+        result = subprocess.CompletedProcess([], 0, stdout="")
+        with patch("os.getuid", return_value=1001), patch("os.getgid", return_value=123), \
+                patch("subprocess.run", return_value=result) as docker, \
+                contextlib.redirect_stdout(io.StringIO()):
+            UPDATE["refresh_image"]("1.2.3")
+        commands = [call.args[0] for call in docker.call_args_list]
+        self.assertEqual(len(commands), 4)
+        self.assertEqual(commands[2][-1], "agent-sandbox-cli:1001-123")
+        self.assertNotIn("-previous", " ".join(sum(commands, [])))
+
+    def test_backup_failure_prevents_promotion(self):
+        current = subprocess.CompletedProcess([], 0, stdout=f"sha256:{'a' * 64}\n")
+        success = subprocess.CompletedProcess([], 0)
+        error = subprocess.CalledProcessError(1, ["docker", "image", "tag"])
+        with patch("os.getuid", return_value=1001), patch("os.getgid", return_value=123), \
+                patch("subprocess.run", side_effect=[success, current, error, success]) as docker, \
+                contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(subprocess.CalledProcessError):
+                UPDATE["refresh_image"]("1.2.3")
+        commands = [call.args[0] for call in docker.call_args_list]
+        self.assertEqual(commands[2][-1], "agent-sandbox-cli:1001-123-previous")
+        self.assertEqual(commands[3][:3], ["docker", "image", "rm"])
+
+    def test_rollback_only_retags_existing_image(self):
+        previous = "sha256:" + "a" * 64
+        current = "sha256:" + "b" * 64
+        with patch("platform.system", return_value="Linux"), patch("os.getuid", return_value=1001), \
+                patch("os.getgid", return_value=123), \
+                patch("subprocess.run", side_effect=[
+                    subprocess.CompletedProcess([], 0, stdout=previous),
+                    subprocess.CompletedProcess([], 0, stdout=current),
+                    subprocess.CompletedProcess([], 0),
+                ]) as docker:
+            code, out, err = self.call("--rollback")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(docker.call_args.args[0],
+                         ["docker", "image", "tag", previous, "agent-sandbox-cli:1001-123"])
+        self.assertIn("Running containers", out)
+
+    def test_rollback_without_previous_does_not_mutate(self):
+        with patch("platform.system", return_value="Linux"), patch("os.getuid", return_value=1001), \
+                patch("subprocess.run",
+                      return_value=subprocess.CompletedProcess([], 0, stdout="")) as docker:
+            code, _, err = self.call("--rollback")
+        self.assertEqual(code, 1)
+        self.assertIn("no previous", err)
+        docker.assert_called_once()
+
+    def test_versions_reads_manifest_offline_without_mounts(self):
+        image = "sha256:" + "a" * 64
+        manifest = "Codex: 1.2.3\nOMP: 4.5.6\nAntigravity CLI: 7.8.9\n"
+        with patch("platform.system", return_value="Linux"), patch("os.getuid", return_value=1001), \
+                patch("subprocess.run", side_effect=[
+                    subprocess.CompletedProcess([], 0, stdout=image),
+                    subprocess.CompletedProcess([], 0, stdout=manifest),
+                ]) as docker:
+            code, out, err = self.call("--versions")
+        self.assertEqual(code, 0, err)
+        self.assertIn(manifest, out)
+        cmd = docker.call_args.args[0]
+        self.assertIn("--network=none", cmd)
+        self.assertIn("--pull=never", cmd)
+        self.assertIn("/bin/cat", cmd)
+        self.assertIn(image, cmd)
+        self.assertNotIn("--mount", cmd)
 
     def test_stable_override_skips_registry_and_rejects_bad_version(self):
         with patch("platform.system", return_value="Linux"), patch("os.getuid", return_value=1001), \
