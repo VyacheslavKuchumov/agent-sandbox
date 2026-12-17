@@ -1,0 +1,113 @@
+"""Herdr supervisor tests; Docker commands are recorded, not executed."""
+import contextlib
+import io
+import json
+from pathlib import Path
+import runpy
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+CID = "a" * 64
+
+
+class Terminal(io.StringIO):
+    def isatty(self):
+        return True
+
+
+class HerdrTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.config = self.root / "agentbox.toml"
+        self.config.write_text("persist_home = true\npersist_skills = false\n")
+        launch = runpy.run_path(str(ROOT / "bin/agentbox"))
+        self.herdr = launch["herdr_session"]
+        self.scope = self.herdr.__globals__
+        self.live = False
+        self.labels = {}
+        self.commands = []
+        self.lock_held = False
+        self.stack = contextlib.ExitStack()
+        self.addCleanup(self.stack.close)
+        self.stack.enter_context(patch.dict(self.scope, {
+            "vpn_lifecycle_lock": self.lifecycle,
+            "state_root": lambda: self.root / "state",
+            "verify_vpn_network": lambda *_: None,
+        }))
+        self.stack.enter_context(patch("subprocess.run", side_effect=self.docker))
+        self.stack.enter_context(patch("sys.stdin", Terminal()))
+        self.stack.enter_context(patch("sys.stdout", Terminal()))
+
+    @contextlib.contextmanager
+    def lifecycle(self):
+        self.assertFalse(self.lock_held)
+        self.lock_held = True
+        try:
+            yield
+        finally:
+            self.lock_held = False
+
+    def docker(self, argv, **_):
+        self.assertEqual(argv[0], "docker")
+        _, command, *args = argv
+        self.commands.append((command, args))
+        stdout = ""
+        if command == "ps":
+            stdout = CID if self.live else ""
+        elif command == "inspect":
+            stdout = json.dumps({"Config": {"Labels": self.labels}, "State": {"Running": True}})
+        elif command == "create":
+            self.assertTrue(self.lock_held)
+            self.labels = dict(args[i + 1].split("=", 1) for i in range(len(args))
+                               if args[i] == "--label")
+            stdout = CID
+        elif command == "start":
+            self.assertTrue(self.lock_held)
+            self.live = True
+        elif command == "stop":
+            self.live = False
+        elif command == "exec":
+            self.assertFalse(self.lock_held)
+        return subprocess.CompletedProcess(argv, 0, stdout)
+
+    def test_create_once_and_reattach_to_same_container(self):
+        self.assertEqual(self.herdr(self.config, "open"), 0)
+        self.assertEqual(self.herdr(self.config, "open"), 0)
+        created, = [a for c, a in self.commands if c == "create"]
+        self.assertEqual(created[created.index("--network") + 1], "none")
+        self.assertIn("--rm", created)
+        self.assertIn("--read-only", created)
+        self.assertNotIn("--privileged", created)
+        self.assertFalse(any("docker.sock" in x for x in created))
+        self.assertTrue(any("dst=/home/agent," in x and "/codex," in x for x in created))
+        self.assertEqual(created[-2:], ["agentbox-herdr-attach", "server"])
+        attaches = [args[-2:] for cmd, args in self.commands if cmd == "exec"]
+        self.assertEqual(attaches, [[CID, "agentbox-herdr-attach"]] * 2)
+
+    def test_policy_change_needs_stop_and_vpn_session_is_reserved(self):
+        self.config.write_text('network = "vpn"\n')
+        self.assertEqual(self.herdr(self.config, "open"), 0)
+        cmd, = [a for c, a in self.commands if c == "create"]
+        self.assertIn("io.agentbox.vpn-session=1", cmd)
+        self.assertIn("agentbox-vpn-agents", cmd)
+        self.config.write_text('network = "off"\n')
+        with self.assertRaisesRegex(ValueError, "previous settings"):
+            self.herdr(self.config, "open")
+        self.assertEqual(self.herdr(self.config, "stop"), 0)
+        self.assertFalse(self.live)
+
+    def test_a_container_with_wrong_owner_is_not_attached_or_stopped(self):
+        self.live = True
+        for action in ("open", "stop"):
+            with self.assertRaisesRegex(ValueError, "does not belong"):
+                self.herdr(self.config, action)
+        self.assertFalse(any(c in ("exec", "stop") for c, _ in self.commands))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -14,7 +14,7 @@
    выбери WSL. В обычном терминале нужного дистрибутива выполняй
    `bin/agentbox run codex`, `bin/agentbox run agy` или `bin/agentbox run omp`.
    [Инструкции для Quick Commands](README.md#orca).
-   Запасной вариант: [Herdr внутри WSL](README.md#herdr-как-запасной-вариант).
+   Запасной вариант: [Herdr в контейнере](README.md#herdr-в-контейнере).
 
 VPN доступен только контейнерам агентов. Для этого не надо менять
 системный VPN, прокси Windows, браузер или маршруты WSL.

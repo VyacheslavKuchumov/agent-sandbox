@@ -32,6 +32,8 @@ VPN_PROXY = "10.89.253.2:7890"
 VPN_SUBNET = "10.89.253.0/24"
 VPN_DRIVER_OPT = "com.docker.network.bridge.gateway_mode_ipv4"
 VPN_SESSION_LABEL = "io.agentbox.vpn-session=1"
+HERDR_OWNER = "io.agentbox.herdr-profile"
+HERDR_POLICY = "io.agentbox.herdr-policy"
 CONFIG_KEYS = {"network", "persist_home", "workdir", "mounts", "vless_file",
                "web", "allow_domains", "task_logs", "persist_skills"}
 JOURNAL_DIR = "/task-log"
@@ -526,7 +528,8 @@ def skills_path(config: Path) -> int:
     return 0
 
 
-def run_command(config: Path, tool: str, args: list[str], *, raw: dict | None = None) -> list[str]:
+def run_command(config: Path, tool: str, args: list[str], *,
+                raw: dict | None = None, herdr: bool = False) -> list[str]:
     if raw is None:
         raw = config_values(config)
     net, persist, mounts, workdir, secret, domains = read_config(config, raw=raw)
@@ -575,8 +578,105 @@ def run_command(config: Path, tool: str, args: list[str], *, raw: dict | None = 
         cmd.extend(["--mount", bind(journal, JOURNAL_DIR, "rw")])
         journal_args = journal_instructions(tool, args, journal, home, cmd)
         print(f"agentbox: task journal: {journal / 'status.md'}", file=sys.stderr)
+    if herdr:
+        cmd.extend(["--env", "AGENTBOX_CODEX_ARGS=" + json.dumps([*codex_config, *journal_args])])
+        return cmd + [herdr_image(), "agentbox-herdr-attach", "server"]
     return cmd + [image(), TOOLS[tool], *codex_config, *journal_args, *args]
 
+
+
+def herdr_image() -> str:
+    return image().replace("agent-sandbox-cli:", "agent-sandbox-herdr:", 1)
+
+
+def docker_output(*args: str) -> str:
+    result = subprocess.run(["docker", *args], stdout=subprocess.PIPE,
+                            text=True, check=False)
+    if result.returncode:
+        fail(f"Docker {args[0]} failed")
+    return result.stdout.strip()
+
+
+def build_herdr() -> int:
+    if subprocess.run(["docker", "image", "inspect", image()],
+                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
+        fail("build the shared CLI image first with 'bin/agentbox build' or 'bin/agentbox-setup'")
+    return subprocess.run(
+        ["docker", "build", "--tag", herdr_image(),
+         "--build-arg", f"AGENTBOX_BASE={image()}",
+         "--file", str(ROOT / "agentbox/Dockerfile.herdr"), str(ROOT / "agentbox")],
+        check=False,
+    ).returncode
+
+
+def find_herdr(name: str, owner: str) -> tuple[str | None, str | None]:
+    ids = docker_output("ps", "--all", "--quiet", "--no-trunc", "--filter", f"name=^/{name}$")
+    if not ids:
+        return None, None
+    if not re.fullmatch(r"[a-f0-9]{64}", ids):
+        fail("could not uniquely identify the Herdr container")
+    obj = json.loads(docker_output("inspect", "--type", "container", "--format", "{{json .}}", ids))
+    labels = obj["Config"]["Labels"] or {}
+    if labels.get(HERDR_OWNER) != owner:
+        fail("refusing to open or stop a container that does not belong to this Agentbox profile")
+    if not obj["State"]["Running"]:
+        fail("Herdr container is stopped; remove the stopped container before retrying")
+    return ids, labels.get(HERDR_POLICY)
+
+
+def herdr_session(config: Path, action: str) -> int:
+    uid = os.getuid()
+    if uid == 0:
+        fail("run agentbox as your regular user, without sudo")
+    if action == "build":
+        return build_herdr()
+    if action == "open" and not (sys.stdin.isatty() and sys.stdout.isatty()):
+        fail("open Herdr from an interactive WSL/Linux terminal")
+    if action == "open" and subprocess.run(
+        ["docker", "image", "inspect", herdr_image()],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    ).returncode:
+        # Never hold the gateway lock during a possibly long image build.
+        if (result := build_herdr()):
+            return result
+    owner = hashlib.sha256(os.fsencode(ROOT) + b"\0" + os.fsencode(config)
+                           + b"\0" + str(uid).encode()).hexdigest()[:20]
+    name = f"agentbox-herdr-{owner}"
+    with vpn_lifecycle_lock():
+        cid, current_policy = find_herdr(name, owner)
+        if action == "stop":
+            if not cid:
+                print("No Herdr container is running for this config.")
+                return 0
+            return subprocess.run(["docker", "stop", cid], check=False).returncode
+
+        raw = config_values(config)
+        settings = read_config(config, raw=raw)
+        network, _, _, _, secret, domains = settings
+        digest = hashlib.sha256(json.dumps(
+            [settings, raw.get("persist_skills", True), raw.get("task_logs", False)],
+            default=str).encode()).hexdigest()
+        if cid and current_policy != digest:
+            fail("Herdr is still using previous settings; save your work and run 'agentbox herdr stop'")
+        if network == "vpn":
+            verify_vpn_network(domains, secret)
+        if not cid:
+            cmd = run_command(config, "codex", [], raw=raw, herdr=True)
+            labels = ["--label", f"{HERDR_OWNER}={owner}", "--label", f"{HERDR_POLICY}={digest}"]
+            if network == "vpn":
+                labels += ["--label", VPN_SESSION_LABEL]
+            cid = docker_output("create", "--name", name, *labels, *cmd[2:])
+            if not re.fullmatch(r"[a-f0-9]{64}", cid):
+                fail("Docker did not return a valid Herdr container ID")
+            started = subprocess.run(["docker", "start", cid], stdout=subprocess.DEVNULL, check=False)
+            if started.returncode:
+                subprocess.run(["docker", "rm", cid], stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, check=False)
+                return started.returncode
+            print("In a Herdr pane, type 'codex'. Detach to keep the session running.", flush=True)
+    return subprocess.run(["docker", "exec", "--interactive", "--tty", "--env",
+                           f"TERM={os.environ.get('TERM') or 'xterm-256color'}",
+                           cid, "agentbox-herdr-attach"], check=False).returncode
 
 
 def doctor(config: Path, check_vpn: bool) -> int:
@@ -659,6 +759,8 @@ def main() -> int:
     sub.add_parser("skills", help="initialize and print the selected profile's skill store")
     v = sub.add_parser("vpn", help="manage the dedicated VPN gateway")
     v.add_argument("vpn_action", choices=("up", "status", "logs", "stop", "down"))
+    h = sub.add_parser("herdr", help="open or manage a persistent containerized Herdr terminal")
+    h.add_argument("herdr_action", nargs="?", choices=("open", "build", "stop"), default="open")
     r = sub.add_parser("run", help="run a CLI; trailing arguments go to that CLI")
     r.add_argument("--herdr", action="store_true",
                    help="add a host-side Herdr agent detection hint")
@@ -681,9 +783,14 @@ def main() -> int:
             local_config = options.config or os.environ.get("AGENTBOX_CONFIG")
             default = (Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
                        / "agent-sandbox/agentbox.toml")
+            repo_config = ROOT / "agentbox.toml"
+            if options.action == "herdr" and not local_config and repo_config.is_file():
+                default = repo_config
             config = Path(local_config or default).expanduser().resolve()
             if local_config and not config.is_file():
                 fail(f"config file does not exist: {config}")
+            if options.action == "herdr":
+                return herdr_session(config, options.herdr_action)
             if options.action == "skills":
                 return skills_path(config)
             if options.action == "doctor":

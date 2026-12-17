@@ -1,0 +1,9 @@
+#!/usr/bin/env python3
+"""Use the same Codex overrides as a normal Agentbox session."""
+import json
+import os
+import sys
+
+codex = "/usr/local/bin/codex"
+args = json.loads(os.environ["AGENTBOX_CODEX_ARGS"])
+os.execv(codex, [codex, *args, *sys.argv[1:]])

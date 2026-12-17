@@ -19,9 +19,11 @@ jobs:
       - run: python3 tests/test_agentbox_orca.py
       - run: python3 tests/test_agentbox_update.py
       - run: python3 tests/test_agentbox_setup.py
+      - run: python3 tests/test_agentbox_herdr.py
       - run: bin/agentbox build
       - run: bin/agentbox-update --versions
       - run: python3 tests/test_agentbox_docker.py
+      - run: python3 tests/test_agentbox_herdr_docker.py
       - run: python3 tests/test_agentbox_vpn_docker.py
       - run: |
           cfg=$(mktemp)
