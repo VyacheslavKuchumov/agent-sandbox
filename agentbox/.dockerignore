@@ -1,3 +1,6 @@
 *
 !Dockerfile
 !agy-session
+!Dockerfile.herdr
+!herdr-codex
+!herdr-attach
