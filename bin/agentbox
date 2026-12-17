@@ -674,8 +674,8 @@ def herdr_session(config: Path, action: str) -> int:
                                stderr=subprocess.DEVNULL, check=False)
                 return started.returncode
             print("In a Herdr pane, type 'codex'. Detach to keep the session running.", flush=True)
-    return subprocess.run(["docker", "exec", "--interactive", "--tty", "--env",
-                           f"TERM={os.environ.get('TERM') or 'xterm-256color'}",
+    return subprocess.run(["docker", "exec", "--interactive", "--tty",
+                           "--detach-keys", "ctrl-p,ctrl-q", "--env", f"TERM={os.environ.get('TERM') or 'xterm-256color'}",
                            cid, "agentbox-herdr-attach"], check=False).returncode
 
 

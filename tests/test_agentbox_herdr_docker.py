@@ -18,7 +18,8 @@ def attach_and_detach(cid):
     pid, tty = pty.fork()
     if pid == 0:
         fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
-        os.execvp("docker", ["docker", "exec", "-it", "--env", "TERM=xterm-256color",
+        os.execvp("docker", ["docker", "exec", "-it", "--detach-keys", "ctrl-p,ctrl-q",
+                             "--env", "TERM=xterm-256color",
                              cid, "agentbox-herdr-attach"])
     output = bytearray()
     sent = False
@@ -32,9 +33,9 @@ def attach_and_detach(cid):
                     if error.errno != errno.EIO:
                         raise
             if not sent and b"\x1b[?2026l" in output:
-                os.write(tty, b"\x02")
-                time.sleep(0.1)
-                os.write(tty, b"q")  # Ctrl+B, Q: Herdr's pinned default detach binding.
+                # Exercise a supported disconnect without emulating a WSL terminal's
+                # key-event protocol. The options match the production launcher.
+                os.write(tty, b"\x10\x11")  # Docker detach: Ctrl+P, Ctrl+Q.
                 sent = True
             ended, status = os.waitpid(pid, os.WNOHANG)
             if ended:
