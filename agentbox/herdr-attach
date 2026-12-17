@@ -10,7 +10,7 @@ umask 077
 mkdir -p "$XDG_CONFIG_HOME" "$XDG_STATE_HOME" "$XDG_RUNTIME_DIR"
 if [ "${1:-}" = server ]; then
     mkdir -p "$XDG_CONFIG_HOME/herdr"
-    printf '[update]\nversion_check = false\nmanifest_check = false\n' > "$XDG_CONFIG_HOME/herdr/config.toml"
+    printf 'onboarding = false\n\n[update]\nversion_check = false\nmanifest_check = false\n' > "$XDG_CONFIG_HOME/herdr/config.toml"
     exec herdr server
 fi
 # Do not race the foreground server by trying to autostart a second one.

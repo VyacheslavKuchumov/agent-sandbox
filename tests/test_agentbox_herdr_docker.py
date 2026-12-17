@@ -31,8 +31,10 @@ def attach_and_detach(cid):
                 except OSError as error:
                     if error.errno != errno.EIO:
                         raise
-            if not sent and b"\x1b[?1049h" in output:
-                os.write(tty, b"\x02q")  # Ctrl+B, Q: Herdr's pinned default detach binding.
+            if not sent and b"\x1b[?2026l" in output:
+                os.write(tty, b"\x02")
+                time.sleep(0.1)
+                os.write(tty, b"q")  # Ctrl+B, Q: Herdr's pinned default detach binding.
                 sent = True
             ended, status = os.waitpid(pid, os.WNOHANG)
             if ended:
