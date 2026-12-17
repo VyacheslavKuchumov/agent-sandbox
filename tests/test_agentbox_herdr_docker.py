@@ -40,7 +40,11 @@ def attach_and_detach(cid):
             ended, status = os.waitpid(pid, os.WNOHANG)
             if ended:
                 pid = None
-                assert sent and os.waitstatus_to_exitcode(status) == 0, bytes(output[-2000:])
+                code = os.waitstatus_to_exitcode(status)
+                # Docker exec can signal a successful escape as exit 1. Do not
+                # accept unrelated errors, and the next attach must still work.
+                detached = code == 0 or (code == 1 and b"read escape sequence" in output)
+                assert sent and detached, (code, bytes(output[-2000:]))
                 return
         raise AssertionError(f"Herdr attach/detach timed out: {bytes(output[-2000:])!r}")
     finally:
