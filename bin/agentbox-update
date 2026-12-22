@@ -85,21 +85,58 @@ def local_image_id(tag: str) -> str | None:
     return next(iter(ids))
 
 
-def versions() -> None:
-    target = update_target(os.getuid())
-    current = local_image_id(target)
-    if current is None:
-        raise ValueError("no local Agentbox image; run bin/agentbox-update first")
+def print_versions(target: str, current: str) -> None:
     result = subprocess.run(["docker", "run", "--rm", "--pull=never", "--network=none",
                              "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
                              "--entrypoint", "/bin/cat", current,
                              "/usr/local/share/agentbox-versions.txt"],
                             capture_output=True, text=True, check=False)
     if result.returncode:
-        raise ValueError("could not read the image version manifest; "
+        raise ValueError(f"could not read the version manifest for {target}; "
                          "older images do not contain one")
     print(f"{target} ({current})")
     print(result.stdout, end="")
+
+
+def versions() -> None:
+    target = update_target(os.getuid())
+    current = local_image_id(target)
+    if current is None:
+        raise ValueError("no local Agentbox image; run bin/agentbox-update first")
+    print_versions(target, current)
+    herdr = runpy.run_path(str(ROOT / "bin/agentbox"))["herdr_image"]()
+    installed = local_image_id(herdr)
+    if installed is not None:
+        print_versions(herdr, installed)
+        print("These are image versions; run codex --version in an existing Herdr pane.")
+
+
+def sync_installed_herdr(base_state: str) -> None:
+    try:
+        launcher = runpy.run_path(str(ROOT / "bin/agentbox"))
+        herdr = launcher["herdr_image"]()
+        if local_image_id(herdr) is None:
+            return
+        if launcher["build_herdr"]():
+            raise ValueError("Docker failed to build the Herdr image")
+        print(f"Updated {herdr} from the selected CLI image. "
+              "Existing Herdr sessions are unchanged; after saving work, "
+              "run bin/agentbox herdr stop, then bin/agentbox herdr.")
+    except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
+        raise RuntimeError(f"{base_state}, but could not refresh Herdr: {error}. "
+                           "Do not restart Herdr until bin/agentbox herdr build succeeds.") from error
+
+
+def warn_herdr_after_rollback() -> None:
+    try:
+        launcher = runpy.run_path(str(ROOT / "bin/agentbox"))
+        if local_image_id(launcher["herdr_image"]()) is not None:
+            print("Herdr was not rebuilt during offline rollback and may use a newer base. "
+                  "Before starting a new Herdr container, run bin/agentbox herdr build.",
+                  file=sys.stderr)
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        print(f"Previous CLI image selected; could not check the Herdr image: {error}",
+              file=sys.stderr)
 
 
 def rollback_image() -> None:
@@ -156,7 +193,7 @@ def refresh_image(version: str) -> None:
                 print(f"Could not remove temporary image tag: {stage}", file=sys.stderr)
         except OSError:
             print(f"Could not remove temporary image tag: {stage}", file=sys.stderr)
-    print(f"Updated {target}. New sessions use it; running containers, credentials, "
+    print(f"Updated {target}. New standalone sessions use it; running containers, credentials, "
           "configuration and VPN are unchanged.")
 
 
@@ -177,7 +214,7 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--orca-only", action="store_true",
                       help="show the official Orca update steps without rebuilding")
     mode.add_argument("--versions", action="store_true", help="show the active local image versions")
-    mode.add_argument("--rollback", action="store_true", help="restore the previous CLI image tag")
+    mode.add_argument("--rollback", action="store_true", help="restore the previous CLI image tag offline")
     parser.add_argument("--vpn", action="store_true", help="also rebuild the pinned VPN image without restarting it")
     parser.add_argument("--codex-version", metavar="X.Y.Z",
                         help="use a specific stable Codex release instead of npm's latest tag")
@@ -198,9 +235,11 @@ def main(argv: list[str] | None = None) -> int:
             versions()
         elif args.rollback:
             rollback_image()
+            warn_herdr_after_rollback()
         else:
             refresh_image(stable_version(args.codex_version) if args.codex_version is not None
                           else latest_codex())
+            sync_installed_herdr("Base CLI image updated")
     except subprocess.CalledProcessError:
         print("agentbox-update: Docker operation failed; the active CLI image tag is unchanged.",
               file=sys.stderr)

@@ -29,6 +29,7 @@ class HerdrTests(unittest.TestCase):
         self.herdr = launch["herdr_session"]
         self.scope = self.herdr.__globals__
         self.live = False
+        self.herdr_layers = '["base"]\n["base", "herdr"]'
         self.labels = {}
         self.commands = []
         self.lock_held = False
@@ -59,6 +60,8 @@ class HerdrTests(unittest.TestCase):
         stdout = ""
         if command == "ps":
             stdout = CID if self.live else ""
+        elif command == "image" and "--format" in args:
+            stdout = self.herdr_layers
         elif command == "inspect":
             stdout = json.dumps({"Config": {"Labels": self.labels}, "State": {"Running": True}})
         elif command == "create":
@@ -88,6 +91,13 @@ class HerdrTests(unittest.TestCase):
         self.assertEqual(created[-2:], ["agentbox-herdr-attach", "server"])
         attaches = [args[-2:] for cmd, args in self.commands if cmd == "exec"]
         self.assertEqual(attaches, [[CID, "agentbox-herdr-attach"]] * 2)
+
+    def test_new_stale_image_warns_without_interrupting_existing_pane(self):
+        self.herdr_layers = '["new-base"]\n["old-base", "herdr"]'
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(self.herdr(self.config, "open"), 0)
+            self.assertEqual(self.herdr(self.config, "open"), 0)
+        self.assertEqual(err.getvalue().count("Herdr image does not match"), 1)
 
     def test_policy_change_needs_stop_and_vpn_session_is_reserved(self):
         self.config.write_text('network = "vpn"\n')

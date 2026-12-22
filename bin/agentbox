@@ -609,6 +609,20 @@ def build_herdr() -> int:
     ).returncode
 
 
+def warn_stale_herdr() -> None:
+    result = subprocess.run(
+        ["docker", "image", "inspect", "--format", "{{json .RootFS.Layers}}", image(), herdr_image()],
+        capture_output=True, text=True, check=False,
+    )
+    try:
+        base, derived = map(json.loads, result.stdout.splitlines()) if result.returncode == 0 else (None, None)
+    except ValueError:
+        base, derived = None, None
+    if not isinstance(base, list) or not base or not isinstance(derived, list) or derived[:len(base)] != base:
+        print("Warning: Herdr image does not match the current CLI image (or could not be verified). "
+              "Run bin/agentbox herdr build before relying on its CLI versions.", file=sys.stderr)
+
+
 def find_herdr(name: str, owner: str) -> tuple[str | None, str | None]:
     ids = docker_output("ps", "--all", "--quiet", "--no-trunc", "--filter", f"name=^/{name}$")
     if not ids:
@@ -661,6 +675,7 @@ def herdr_session(config: Path, action: str) -> int:
         if network == "vpn":
             verify_vpn_network(domains, secret)
         if not cid:
+            warn_stale_herdr()
             cmd = run_command(config, "codex", [], raw=raw, herdr=True)
             labels = ["--label", f"{HERDR_OWNER}={owner}", "--label", f"{HERDR_POLICY}={digest}"]
             if network == "vpn":
