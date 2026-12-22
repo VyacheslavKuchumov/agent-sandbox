@@ -20,6 +20,66 @@ class UpdateTests(unittest.TestCase):
             code = UPDATE["main"](list(args))
         return code, out.getvalue(), err.getvalue()
 
+    def test_herdr_update_uses_shared_builder_only_when_installed(self):
+        image = "sha256:" + "a" * 64
+        tag = "agent-sandbox-herdr:1001-123"
+        with patch("os.getuid", return_value=1001), patch("os.getgid", return_value=123), \
+                patch("subprocess.run", side_effect=[
+                    subprocess.CompletedProcess([], 0, stdout=image),
+                    subprocess.CompletedProcess([], 0),
+                    subprocess.CompletedProcess([], 0),
+                ]) as docker, contextlib.redirect_stdout(io.StringIO()) as out:
+            UPDATE["sync_installed_herdr"]("Base CLI image updated")
+        self.assertEqual(docker.call_args_list[0].args[0][-1], f"reference={tag}")
+        build = docker.call_args_list[2].args[0]
+        self.assertEqual(build[:4], ["docker", "build", "--tag", tag])
+        self.assertIn("AGENTBOX_BASE=agent-sandbox-cli:1001-123", build)
+        self.assertIn("Existing Herdr sessions are unchanged", out.getvalue())
+
+    def test_no_herdr_image_does_not_install_it(self):
+        with patch("os.getuid", return_value=1001), patch("os.getgid", return_value=123), \
+                patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, stdout="")) as docker:
+            UPDATE["sync_installed_herdr"]("Base CLI image updated")
+        docker.assert_called_once()
+        self.assertIn("reference=agent-sandbox-herdr:1001-123", docker.call_args.args[0])
+
+    def test_versions_labels_base_and_herdr_images(self):
+        base, herdr = ["sha256:" + digit * 64 for digit in "ab"]
+        result = lambda value: subprocess.CompletedProcess([], 0, stdout=value)
+        with patch("platform.system", return_value="Linux"), patch("os.getuid", return_value=1001), \
+                patch("os.getgid", return_value=123), patch("subprocess.run", side_effect=[
+                    result(base), result("Codex: 1.2.3\n"), result(herdr), result("Codex: 1.2.2\n"),
+                ]) as docker:
+            code, out, err = self.call("--versions")
+        self.assertEqual(code, 0, err)
+        self.assertIn(f"agent-sandbox-cli:1001-123 ({base})\nCodex: 1.2.3", out)
+        self.assertIn(f"agent-sandbox-herdr:1001-123 ({herdr})\nCodex: 1.2.2", out)
+        self.assertIn("codex --version in an existing Herdr pane", out)
+        for call in docker.call_args_list[1::2]:
+            self.assertIn("--network=none", call.args[0])
+
+    def test_herdr_failure_reports_partial_success(self):
+        with patch("platform.system", return_value="Linux"), patch("os.getuid", return_value=1001), \
+                patch.dict(GLOBALS, {"refresh_image": lambda _: None, "local_image_id": lambda _: "installed"}), \
+                patch("subprocess.run", side_effect=[
+                    subprocess.CompletedProcess([], 0), subprocess.CompletedProcess([], 1)
+                ]):
+            code, _, err = self.call("--codex-version", "1.2.3")
+        self.assertEqual(code, 1)
+        self.assertIn("Base CLI image updated, but could not refresh Herdr", err)
+        self.assertNotIn("active CLI image tag is unchanged", err)
+
+    def test_rollback_warns_but_does_not_rebuild_installed_herdr(self):
+        image = "sha256:" + "a" * 64
+        with patch("platform.system", return_value="Linux"), patch("os.getuid", return_value=1001), \
+                patch.dict(GLOBALS, {"rollback_image": lambda: None}), \
+                patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, stdout=image)) as docker:
+            code, _, err = self.call("--rollback")
+        self.assertEqual(code, 0)
+        self.assertIn("Herdr was not rebuilt during offline rollback", err)
+        docker.assert_called_once()
+        self.assertEqual(docker.call_args.args[0][:3], ["docker", "image", "ls"])
+
     def test_latest_from_official_registry(self):
         payload = json.dumps({"name": "@openai/codex", "version": "99.2.1"}).encode()
         with patch("urllib.request.urlopen", return_value=io.BytesIO(payload)) as fetch:
@@ -125,10 +185,11 @@ class UpdateTests(unittest.TestCase):
                     subprocess.CompletedProcess([], 0, stdout=previous),
                     subprocess.CompletedProcess([], 0, stdout=current),
                     subprocess.CompletedProcess([], 0),
+                    subprocess.CompletedProcess([], 0, stdout=""),
                 ]) as docker:
             code, out, err = self.call("--rollback")
         self.assertEqual(code, 0, err)
-        self.assertEqual(docker.call_args.args[0],
+        self.assertEqual(docker.call_args_list[2].args[0],
                          ["docker", "image", "tag", previous, "agent-sandbox-cli:1001-123"])
         self.assertIn("Running containers", out)
 
@@ -148,11 +209,12 @@ class UpdateTests(unittest.TestCase):
                 patch("subprocess.run", side_effect=[
                     subprocess.CompletedProcess([], 0, stdout=image),
                     subprocess.CompletedProcess([], 0, stdout=manifest),
+                    subprocess.CompletedProcess([], 0, stdout=""),
                 ]) as docker:
             code, out, err = self.call("--versions")
         self.assertEqual(code, 0, err)
         self.assertIn(manifest, out)
-        cmd = docker.call_args.args[0]
+        cmd = docker.call_args_list[1].args[0]
         self.assertIn("--network=none", cmd)
         self.assertIn("--pull=never", cmd)
         self.assertIn("/bin/cat", cmd)
@@ -161,7 +223,8 @@ class UpdateTests(unittest.TestCase):
 
     def test_stable_override_skips_registry_and_rejects_bad_version(self):
         with patch("platform.system", return_value="Linux"), patch("os.getuid", return_value=1001), \
-                patch.dict(GLOBALS, {"latest_codex": lambda: self.fail("unexpected registry lookup"),
+                patch.dict(GLOBALS, {"sync_installed_herdr": lambda _: None,
+                                     "latest_codex": lambda: self.fail("unexpected registry lookup"),
                                      "refresh_image": lambda ver: self.assertEqual(ver, "1.2.3")}):
             self.assertEqual(self.call("--codex-version", "1.2.3")[0], 0)
             code, _, err = self.call("--codex-version", "latest")
@@ -170,7 +233,7 @@ class UpdateTests(unittest.TestCase):
 
     def test_optional_vpn_rebuild_never_restarts_running_gateway(self):
         with patch("platform.system", return_value="Linux"), patch("os.getuid", return_value=1001), \
-                patch.dict(GLOBALS, {"refresh_image": lambda _: None}), \
+                patch.dict(GLOBALS, {"refresh_image": lambda _: None, "sync_installed_herdr": lambda _: None}), \
                 patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0)) as docker:
             code, out, err = self.call("--codex-version", "1.2.3", "--vpn")
         self.assertEqual(code, 0, err)
@@ -193,7 +256,7 @@ class UpdateTests(unittest.TestCase):
 
     def test_orca_is_explicit_and_never_calls_an_installer(self):
         with patch("platform.system", return_value="Linux"), patch("os.getuid", return_value=1001), \
-                patch.dict(GLOBALS, {"is_wsl": lambda: True,
+                patch.dict(GLOBALS, {"is_wsl": lambda: True, "sync_installed_herdr": lambda _: None,
                                      "refresh_image": lambda version: None}), \
                 patch("subprocess.run", side_effect=AssertionError("unexpected installer")):
             code, out, _ = self.call("--orca-only")

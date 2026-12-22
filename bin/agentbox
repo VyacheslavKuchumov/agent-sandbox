@@ -609,6 +609,27 @@ def build_herdr() -> int:
     ).returncode
 
 
+def matching_herdr_image_id() -> str | None:
+    result = subprocess.run(
+        ["docker", "image", "inspect", "--format", "{{.Id}} {{json .RootFS.Layers}}",
+         image(), herdr_image()],
+        capture_output=True, text=True, check=False,
+    )
+    if result.returncode:
+        return None
+    try:
+        (_, base_json), (derived_id, derived_json) = (
+            line.split(" ", 1) for line in result.stdout.splitlines()
+        )
+        base, derived = json.loads(base_json), json.loads(derived_json)
+    except ValueError:
+        return None
+    if (re.fullmatch(r"sha256:[0-9a-f]{64}", derived_id)
+            and isinstance(base, list) and base
+            and isinstance(derived, list) and derived[:len(base)] == base):
+        return derived_id
+    return None
+
 def find_herdr(name: str, owner: str) -> tuple[str | None, str | None]:
     ids = docker_output("ps", "--all", "--quiet", "--no-trunc", "--filter", f"name=^/{name}$")
     if not ids:
@@ -632,16 +653,17 @@ def herdr_session(config: Path, action: str) -> int:
         return build_herdr()
     if action == "open" and not (sys.stdin.isatty() and sys.stdout.isatty()):
         fail("open Herdr from an interactive WSL/Linux terminal")
-    if action == "open" and subprocess.run(
-        ["docker", "image", "inspect", herdr_image()],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    ).returncode:
-        # Never hold the gateway lock during a possibly long image build.
-        if (result := build_herdr()):
-            return result
     owner = hashlib.sha256(os.fsencode(ROOT) + b"\0" + os.fsencode(config)
                            + b"\0" + str(uid).encode()).hexdigest()[:20]
     name = f"agentbox-herdr-{owner}"
+    build_failed = 0
+    if action == "open":
+        with vpn_lifecycle_lock():
+            existing, _ = find_herdr(name, owner)
+        if not existing and matching_herdr_image_id() is None:
+            # Never hold the gateway lock during a possibly long image build.
+            print("Building Herdr for the current CLI image…", flush=True)
+            build_failed = build_herdr()
     with vpn_lifecycle_lock():
         cid, current_policy = find_herdr(name, owner)
         if action == "stop":
@@ -661,7 +683,13 @@ def herdr_session(config: Path, action: str) -> int:
         if network == "vpn":
             verify_vpn_network(domains, secret)
         if not cid:
+            if build_failed:
+                return build_failed
+            derived_id = matching_herdr_image_id()
+            if derived_id is None:
+                fail("Herdr image does not match the current CLI image; retry bin/agentbox herdr")
             cmd = run_command(config, "codex", [], raw=raw, herdr=True)
+            cmd[-3] = derived_id  # Use the verified immutable image, not its mutable tag.
             labels = ["--label", f"{HERDR_OWNER}={owner}", "--label", f"{HERDR_POLICY}={digest}"]
             if network == "vpn":
                 labels += ["--label", VPN_SESSION_LABEL]
