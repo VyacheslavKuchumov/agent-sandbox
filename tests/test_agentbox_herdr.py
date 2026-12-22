@@ -11,6 +11,9 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 CID = "a" * 64
+BASE_ID = "sha256:" + "b" * 64
+HERDR_ID = "sha256:" + "c" * 64
+MATCHING = f'{BASE_ID} ["base"]\n{HERDR_ID} ["base", "herdr"]'
 
 
 class Terminal(io.StringIO):
@@ -29,7 +32,9 @@ class HerdrTests(unittest.TestCase):
         self.herdr = launch["herdr_session"]
         self.scope = self.herdr.__globals__
         self.live = False
-        self.herdr_layers = '["base"]\n["base", "herdr"]'
+        self.herdr_layers = MATCHING
+        self.build_status = 0
+        self.build_matches = True
         self.labels = {}
         self.commands = []
         self.lock_held = False
@@ -62,6 +67,11 @@ class HerdrTests(unittest.TestCase):
             stdout = CID if self.live else ""
         elif command == "image" and "--format" in args:
             stdout = self.herdr_layers
+        elif command == "build":
+            self.assertFalse(self.lock_held)
+            if not self.build_status and self.build_matches:
+                self.herdr_layers = MATCHING
+            return subprocess.CompletedProcess(argv, self.build_status, "")
         elif command == "inspect":
             stdout = json.dumps({"Config": {"Labels": self.labels}, "State": {"Running": True}})
         elif command == "create":
@@ -88,16 +98,33 @@ class HerdrTests(unittest.TestCase):
         self.assertNotIn("--privileged", created)
         self.assertFalse(any("docker.sock" in x for x in created))
         self.assertTrue(any("dst=/home/agent," in x and "/codex," in x for x in created))
-        self.assertEqual(created[-2:], ["agentbox-herdr-attach", "server"])
+        self.assertEqual(created[-3:], [HERDR_ID, "agentbox-herdr-attach", "server"])
+        self.assertFalse(any(c == "build" for c, _ in self.commands))
         attaches = [args[-2:] for cmd, args in self.commands if cmd == "exec"]
         self.assertEqual(attaches, [[CID, "agentbox-herdr-attach"]] * 2)
 
-    def test_new_stale_image_warns_without_interrupting_existing_pane(self):
-        self.herdr_layers = '["new-base"]\n["old-base", "herdr"]'
-        with contextlib.redirect_stderr(io.StringIO()) as err:
-            self.assertEqual(self.herdr(self.config, "open"), 0)
-            self.assertEqual(self.herdr(self.config, "open"), 0)
-        self.assertEqual(err.getvalue().count("Herdr image does not match"), 1)
+    def test_stale_or_missing_image_builds_once_without_holding_lock(self):
+        for initial in (f'{BASE_ID} ["new"]\n{HERDR_ID} ["old", "herdr"]', ""):
+            with self.subTest(initial=initial):
+                self.live = False
+                self.commands.clear()
+                self.herdr_layers = initial
+                self.assertEqual(self.herdr(self.config, "open"), 0)
+                self.herdr_layers = ""  # An existing container still reattaches.
+                self.assertEqual(self.herdr(self.config, "open"), 0)
+                self.assertEqual(sum(cmd == "build" for cmd, _ in self.commands), 1)
+                self.assertEqual(sum(cmd == "create" for cmd, _ in self.commands), 1)
+                self.assertEqual(sum(cmd == "exec" for cmd, _ in self.commands), 2)
+
+    def test_build_failure_or_unmatched_output_does_not_create(self):
+        self.herdr_layers = ""
+        self.build_status = 9
+        self.assertEqual(self.herdr(self.config, "open"), 9)
+        self.build_status = 0
+        self.build_matches = False
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            self.herdr(self.config, "open")
+        self.assertFalse(any(cmd == "create" for cmd, _ in self.commands))
 
     def test_policy_change_needs_stop_and_vpn_session_is_reserved(self):
         self.config.write_text('network = "vpn"\n')

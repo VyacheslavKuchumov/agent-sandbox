@@ -124,7 +124,7 @@ def sync_installed_herdr(base_state: str) -> None:
               "run bin/agentbox herdr stop, then bin/agentbox herdr.")
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
         raise RuntimeError(f"{base_state}, but could not refresh Herdr: {error}. "
-                           "Do not restart Herdr until bin/agentbox herdr build succeeds.") from error
+                           "The next new Herdr container will retry the build.") from error
 
 
 def warn_herdr_after_rollback() -> None:
@@ -132,7 +132,7 @@ def warn_herdr_after_rollback() -> None:
         launcher = runpy.run_path(str(ROOT / "bin/agentbox"))
         if local_image_id(launcher["herdr_image"]()) is not None:
             print("Herdr was not rebuilt during offline rollback and may use a newer base. "
-                  "Before starting a new Herdr container, run bin/agentbox herdr build.",
+                  "The next new Herdr container will rebuild it if needed.",
                   file=sys.stderr)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         print(f"Previous CLI image selected; could not check the Herdr image: {error}",
