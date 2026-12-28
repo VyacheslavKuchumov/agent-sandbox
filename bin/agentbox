@@ -645,6 +645,48 @@ def find_herdr(name: str, owner: str) -> tuple[str | None, str | None]:
     return ids, labels.get(HERDR_POLICY)
 
 
+def herdr_container_image(cid: str) -> str | None:
+    """Inspect only the image ID and UID:GID, not container secrets or mounts."""
+    if not re.fullmatch(r"[a-f0-9]{64}", cid):
+        return None
+    result = subprocess.run(
+        ["docker", "inspect", "--type", "container", "--format",
+         "{{.Image}} {{.Config.User}}", cid],
+        capture_output=True, text=True, check=False,
+    )
+    fields = result.stdout.split()
+    if (result.returncode or len(fields) != 2
+            or fields[1] != f"{os.getuid()}:{os.getgid()}"
+            or not re.fullmatch(r"sha256:[a-f0-9]{64}", fields[0])):
+        return None
+    return fields[0]
+
+
+HERDR_RESTART_HINT = (
+    "Save your work, then run 'bin/agentbox herdr stop' and 'bin/agentbox herdr' "
+    "with the same config to use the new image. Existing sessions are not stopped automatically."
+)
+
+
+def newer_herdr_image_available(cid: str) -> bool:
+    running = herdr_container_image(cid)
+    if running is None:
+        return False
+    installed = matching_herdr_image_id()
+    return installed is not None and running != installed
+
+
+def confirm_herdr_restart() -> bool:
+    print("A different Herdr image is installed; this container is still using the previous image.",
+          file=sys.stderr)
+    print(HERDR_RESTART_HINT, file=sys.stderr)
+    try:
+        answer = input("Close ALL current Herdr panes and restart now? [y/N] ")
+    except EOFError:
+        return False
+    return answer.strip().lower() in ("y", "yes")
+
+
 def herdr_session(config: Path, action: str) -> int:
     uid = os.getuid()
     if uid == 0:
@@ -657,6 +699,7 @@ def herdr_session(config: Path, action: str) -> int:
                            + b"\0" + str(uid).encode()).hexdigest()[:20]
     name = f"agentbox-herdr-{owner}"
     build_failed = 0
+    offer_restart = False
     if action == "open":
         with vpn_lifecycle_lock():
             existing, _ = find_herdr(name, owner)
@@ -702,6 +745,26 @@ def herdr_session(config: Path, action: str) -> int:
                                stderr=subprocess.DEVNULL, check=False)
                 return started.returncode
             print("In a Herdr pane, type 'codex'. Detach to keep the session running.", flush=True)
+        else:
+            offer_restart = newer_herdr_image_available(cid)
+    # Never wait for human input while holding the VPN lifecycle lock. Declining
+    # attaches to the old session so the user can save work.
+    if offer_restart:
+        try:
+            restart = confirm_herdr_restart()
+        except KeyboardInterrupt:
+            return 130
+        if restart:
+            with vpn_lifecycle_lock():
+                confirmed, _ = find_herdr(name, owner)
+                if confirmed != cid:
+                    fail("Herdr changed while awaiting confirmation; retry to avoid stopping another session")
+                if not newer_herdr_image_available(cid):
+                    fail("The selected Herdr image changed; retry before stopping this session")
+                stopped = subprocess.run(["docker", "stop", cid], check=False)
+                if stopped.returncode:
+                    return stopped.returncode
+            return herdr_session(config, "open")
     return subprocess.run(["docker", "exec", "--interactive", "--tty",
                            "--detach-keys", "ctrl-p,ctrl-q", "--env", f"TERM={os.environ.get('TERM') or 'xterm-256color'}",
                            cid, "agentbox-herdr-attach"], check=False).returncode

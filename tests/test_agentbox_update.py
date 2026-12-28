@@ -48,7 +48,7 @@ class UpdateTests(unittest.TestCase):
         result = lambda value: subprocess.CompletedProcess([], 0, stdout=value)
         with patch("platform.system", return_value="Linux"), patch("os.getuid", return_value=1001), \
                 patch("os.getgid", return_value=123), patch("subprocess.run", side_effect=[
-                    result(base), result("Codex: 1.2.3\n"), result(herdr), result("Codex: 1.2.2\n"),
+                    result(base), result("Codex: 1.2.3\n"), result(herdr), result("Codex: 1.2.2\n"), result(""),
                 ]) as docker:
             code, out, err = self.call("--versions")
         self.assertEqual(code, 0, err)
@@ -57,6 +57,25 @@ class UpdateTests(unittest.TestCase):
         self.assertIn("codex --version in an existing Herdr pane", out)
         for call in docker.call_args_list[1::2]:
             self.assertIn("--network=none", call.args[0])
+
+    def test_versions_reports_live_stale_herdr_separately(self):
+        base, herdr, old = ["sha256:" + digit * 64 for digit in "abc"]
+        cid, foreign, current = [digit * 64 for digit in "def"]
+        result = lambda value: subprocess.CompletedProcess([], 0, stdout=value)
+        with patch("platform.system", return_value="Linux"), patch("os.getuid", return_value=1001), \
+                patch("os.getgid", return_value=123), patch("subprocess.run", side_effect=[
+                    result(base), result("Codex: 1.2.3\n"), result(herdr), result("Codex: 1.2.3\n"),
+                    result(f"{cid}\n{foreign}\n{current}\n"),
+                    result(f"{old} 1001:123"), result("Codex: 1.2.2\n"),
+                    result(f"{old} 999:999"), result(f"{herdr} 1001:123"),
+                ]) as docker:
+            code, out, err = self.call("--versions")
+        self.assertEqual(code, 0, err)
+        self.assertIn(f"Running Herdr CLI ({old})\nCodex: 1.2.2", out)
+        self.assertIn("herdr stop", out)
+        self.assertIn("Uses the installed Herdr image", out)
+        self.assertNotIn(foreign[:12], out)
+        self.assertFalse(any(call.args[0][1] in ("stop", "exec") for call in docker.call_args_list))
 
     def test_herdr_failure_reports_partial_success(self):
         with patch("platform.system", return_value="Linux"), patch("os.getuid", return_value=1001), \
@@ -209,6 +228,7 @@ class UpdateTests(unittest.TestCase):
                 patch("subprocess.run", side_effect=[
                     subprocess.CompletedProcess([], 0, stdout=image),
                     subprocess.CompletedProcess([], 0, stdout=manifest),
+                    subprocess.CompletedProcess([], 0, stdout=""),
                     subprocess.CompletedProcess([], 0, stdout=""),
                 ]) as docker:
             code, out, err = self.call("--versions")
