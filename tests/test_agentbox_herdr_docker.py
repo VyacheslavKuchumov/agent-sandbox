@@ -76,8 +76,13 @@ def wait_ready(cid):
 def check_shell(cid, *, seed_history):
     panes = json.loads(herdr_api(cid, "pane", "list"))["result"]["panes"]
     pane = panes[0]["pane_id"]
+    # First wait until the default shell is ready and report useful diagnostics;
+    # some terminals attach before Zsh finishes initializing completion.
+    herdr_api(cid, "pane", "wait-output", pane, "--match", "%", "--timeout", "10000")
     # A real command in a default pane, not a separately launched zsh.
-    command = ('[[ -n "$ZSH_VERSION" && "$SHELL" = /bin/bash && '
+    command = ('print -r -- SHELL_CHECK "$ZSH_VERSION" "$SHELL" "$HISTFILE" "$options[sharehistory]" '
+               '$+functions[_zsh_autosuggest_accept] $+functions[_zsh_highlight]; '
+               '[[ -n "$ZSH_VERSION" && "$SHELL" = /bin/bash && '
                '-o sharehistory && -o histignorespace && '
                '$HISTFILE = "$HOME/.zsh_history" && '
                '$+functions[_zsh_autosuggest_accept] = 1 && '
@@ -124,6 +129,12 @@ with tempfile.TemporaryDirectory() as temp:
                             "import os,socket; assert os.geteuid() and socket.if_nameindex()==[(1,'lo')]; "
                             "assert not os.path.exists('/var/run/docker.sock')"], check=True)
         except BaseException:
+            try:
+                for pane in json.loads(herdr_api(cid, "pane", "list"))["result"]["panes"]:
+                    print(herdr_api(cid, "pane", "read", pane["pane_id"], "--source", "recent-unwrapped"),
+                          flush=True)
+            except Exception:
+                pass
             subprocess.run(["docker", "logs", cid], check=False)
             raise
         finally:

@@ -1,5 +1,7 @@
 # Interactive Herdr defaults; not sourced by noninteractive agent commands.
 [[ -o interactive ]] || return
+# Keep subprocess shell selection Bash-compatible even if a PTY layer sets SHELL.
+export SHELL=/bin/bash
 
 # The container's HOME is already private and optionally persisted per profile.
 HISTFILE="$HOME/.zsh_history"
