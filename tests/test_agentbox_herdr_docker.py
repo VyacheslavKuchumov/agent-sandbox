@@ -107,6 +107,7 @@ def check_shell(cid, *, seed_history):
 ROOT = Path(__file__).resolve().parents[1]
 launcher = runpy.run_path(str(ROOT / "bin/agentbox"))
 subprocess.run([str(ROOT / "bin/agentbox"), "herdr", "build"], check=True)
+assert launcher["matching_herdr_image_id"]() is not None, "fresh derived image must match base and source revision"
 
 with tempfile.TemporaryDirectory() as temp:
     root = Path(temp)
