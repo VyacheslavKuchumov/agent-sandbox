@@ -2,6 +2,7 @@
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import runpy
 import subprocess
@@ -44,6 +45,7 @@ class HerdrTests(unittest.TestCase):
         self.scope = self.herdr.__globals__
         self.live = False
         self.herdr_layers = MATCHING
+        self.running_image = HERDR_ID
         self.build_status = 0
         self.build_matches = True
         self.labels = {}
@@ -84,11 +86,15 @@ class HerdrTests(unittest.TestCase):
                 self.herdr_layers = MATCHING
             return subprocess.CompletedProcess(argv, self.build_status, "")
         elif command == "inspect":
-            stdout = json.dumps({"Config": {"Labels": self.labels}, "State": {"Running": True}})
+            if "{{.Image}} {{.Config.User}}" in args:
+                stdout = f"{self.running_image} {os.getuid()}:{os.getgid()}"
+            else:
+                stdout = json.dumps({"Config": {"Labels": self.labels}, "State": {"Running": True}})
         elif command == "create":
             self.assertTrue(self.lock_held)
             self.labels = dict(args[i + 1].split("=", 1) for i in range(len(args))
                                if args[i] == "--label")
+            self.running_image = args[-3]
             stdout = CID
         elif command == "start":
             self.assertTrue(self.lock_held)
@@ -138,6 +144,64 @@ class HerdrTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "does not match"):
             self.herdr(self.config, "open")
         self.assertFalse(any(cmd == "create" for cmd, _ in self.commands))
+
+    def test_stale_live_container_defaults_to_reattach_without_stop(self):
+        self.assertEqual(self.herdr(self.config, "open"), 0)
+        self.running_image = "sha256:" + "d" * 64
+        with patch("builtins.input", return_value="") as prompt, \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(self.herdr(self.config, "open"), 0)
+        prompt.assert_called_once()
+        self.assertIn("Close ALL", prompt.call_args.args[0])
+        self.assertIn("herdr stop", err.getvalue())
+        self.assertFalse(any(cmd == "stop" for cmd, _ in self.commands))
+        self.assertEqual(sum(cmd == "create" for cmd, _ in self.commands), 1)
+
+    def test_stale_live_container_restarts_only_after_yes(self):
+        self.assertEqual(self.herdr(self.config, "open"), 0)
+        self.running_image = "sha256:" + "d" * 64
+        def confirm(_):
+            self.assertFalse(self.lock_held)
+            return "yes"
+        with patch("builtins.input", side_effect=confirm) as prompt:
+            self.assertEqual(self.herdr(self.config, "open"), 0)
+        prompt.assert_called_once()
+        self.assertEqual(sum(cmd == "stop" for cmd, _ in self.commands), 1)
+        self.assertEqual(sum(cmd == "create" for cmd, _ in self.commands), 2)
+        self.assertEqual(self.running_image, HERDR_ID)
+
+    def test_stale_restart_refuses_container_changed_after_prompt(self):
+        self.assertEqual(self.herdr(self.config, "open"), 0)
+        self.running_image = "sha256:" + "d" * 64
+        def confirm(_):
+            self.live = False
+            return "yes"
+        with patch("builtins.input", side_effect=confirm):
+            with self.assertRaisesRegex(ValueError, "changed while awaiting confirmation"):
+                self.herdr(self.config, "open")
+        self.assertFalse(any(cmd == "stop" for cmd, _ in self.commands))
+
+    def test_stale_restart_refuses_config_change_before_stop(self):
+        self.assertEqual(self.herdr(self.config, "open"), 0)
+        self.running_image = "sha256:" + "d" * 64
+        def confirm(_):
+            self.config.write_text('network = "off"\npersist_home = false\n')
+            return "yes"
+        with patch("builtins.input", side_effect=confirm):
+            with self.assertRaisesRegex(ValueError, "settings changed"):
+                self.herdr(self.config, "open")
+        self.assertFalse(any(cmd == "stop" for cmd, _ in self.commands))
+
+    def test_stale_restart_refuses_different_image_before_stop(self):
+        self.assertEqual(self.herdr(self.config, "open"), 0)
+        self.running_image = "sha256:" + "d" * 64
+        def confirm(_):
+            self.herdr_layers = MATCHING.replace(HERDR_ID, "sha256:" + "e" * 64)
+            return "yes"
+        with patch("builtins.input", side_effect=confirm):
+            with self.assertRaisesRegex(ValueError, "selected Herdr image changed"):
+                self.herdr(self.config, "open")
+        self.assertFalse(any(cmd == "stop" for cmd, _ in self.commands))
 
     def test_policy_change_needs_stop_and_vpn_session_is_reserved(self):
         self.config.write_text('network = "vpn"\n')

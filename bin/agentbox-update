@@ -98,17 +98,46 @@ def print_versions(target: str, current: str) -> None:
     print(result.stdout, end="")
 
 
+def report_running_herdr(launcher: dict, installed: str | None) -> None:
+    result = subprocess.run(
+        ["docker", "ps", "--no-trunc", "--quiet", "--filter",
+         f'label={launcher["HERDR_OWNER"]}', "--filter", "status=running"],
+        check=False, capture_output=True, text=True,
+    )
+    if result.returncode:
+        print("Could not check running Herdr containers.", file=sys.stderr)
+        return
+    for cid in result.stdout.splitlines():
+        # Restrict the inspection to Agentbox's containers for this UID:GID.
+        running = launcher["herdr_container_image"](cid)
+        if running is None:
+            continue
+        print(f"Running Herdr container {cid[:12]} ({running})")
+        if running == installed:
+            print("Uses the installed Herdr image.")
+            continue
+        # The old image is kept by the live container, even after its tag moves.
+        try:
+            print_versions("Running Herdr CLI", running)
+        except ValueError as error:
+            print(f"Could not read the running image manifest: {error}", file=sys.stderr)
+        if installed is not None:
+            print("A different Herdr image is installed. " + launcher["HERDR_RESTART_HINT"])
+
+
 def versions() -> None:
     target = update_target(os.getuid())
     current = local_image_id(target)
     if current is None:
         raise ValueError("no local Agentbox image; run bin/agentbox-update first")
     print_versions(target, current)
-    herdr = runpy.run_path(str(ROOT / "bin/agentbox"))["herdr_image"]()
+    launcher = runpy.run_path(str(ROOT / "bin/agentbox"))
+    herdr = launcher["herdr_image"]()
     installed = local_image_id(herdr)
     if installed is not None:
         print_versions(herdr, installed)
         print("These are image versions; run codex --version in an existing Herdr pane.")
+    report_running_herdr(launcher, installed)
 
 
 def sync_installed_herdr(base_state: str) -> None:
