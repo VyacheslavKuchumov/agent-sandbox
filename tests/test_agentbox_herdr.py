@@ -168,6 +168,28 @@ class HerdrTests(unittest.TestCase):
                 self.herdr(self.config, "open")
         self.assertFalse(any(cmd == "stop" for cmd, _ in self.commands))
 
+    def test_stale_restart_refuses_config_change_before_stop(self):
+        self.assertEqual(self.herdr(self.config, "open"), 0)
+        self.running_image = "sha256:" + "d" * 64
+        def confirm(_):
+            self.config.write_text('network = "off"\npersist_home = false\n')
+            return "yes"
+        with patch("builtins.input", side_effect=confirm):
+            with self.assertRaisesRegex(ValueError, "settings changed"):
+                self.herdr(self.config, "open")
+        self.assertFalse(any(cmd == "stop" for cmd, _ in self.commands))
+
+    def test_stale_restart_refuses_different_image_before_stop(self):
+        self.assertEqual(self.herdr(self.config, "open"), 0)
+        self.running_image = "sha256:" + "d" * 64
+        def confirm(_):
+            self.herdr_layers = MATCHING.replace(HERDR_ID, "sha256:" + "e" * 64)
+            return "yes"
+        with patch("builtins.input", side_effect=confirm):
+            with self.assertRaisesRegex(ValueError, "selected Herdr image changed"):
+                self.herdr(self.config, "open")
+        self.assertFalse(any(cmd == "stop" for cmd, _ in self.commands))
+
     def test_policy_change_needs_stop_and_vpn_session_is_reserved(self):
         self.config.write_text('network = "vpn"\n')
         self.assertEqual(self.herdr(self.config, "open"), 0)
