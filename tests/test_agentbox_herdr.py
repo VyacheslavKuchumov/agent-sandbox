@@ -14,10 +14,17 @@ CID = "a" * 64
 BASE_ID = "sha256:" + "b" * 64
 HERDR_ID = "sha256:" + "c" * 64
 REVISION = runpy.run_path(str(ROOT / "bin/agentbox"))["herdr_revision"]()
-MATCHING = f'{BASE_ID}\t["base"]\t""\n{HERDR_ID}\t["base", "herdr"]\t"{REVISION}"'
-OLD_LAYOUT = f'{BASE_ID}\t["base"]\t""\n{HERDR_ID}\t["base", "herdr"]\t""'
-OLD_BASE = f'{BASE_ID}\t["new"]\t""\n{HERDR_ID}\t["old", "herdr"]\t"{REVISION}"'
+def inspected(base_layers, herdr_layers, revision):
+    return json.dumps([
+        {"Id": BASE_ID, "RootFS": {"Layers": base_layers}, "Config": {"Labels": None}},
+        {"Id": HERDR_ID, "RootFS": {"Layers": herdr_layers},
+         "Config": {"Labels": {"io.agentbox.herdr-revision": revision} if revision else None}},
+    ])
 
+
+MATCHING = inspected(["base"], ["base", "herdr"], REVISION)
+OLD_LAYOUT = inspected(["base"], ["base", "herdr"], None)
+OLD_BASE = inspected(["new"], ["old", "herdr"], REVISION)
 
 
 class Terminal(io.StringIO):
@@ -69,7 +76,7 @@ class HerdrTests(unittest.TestCase):
         stdout = ""
         if command == "ps":
             stdout = CID if self.live else ""
-        elif command == "image" and "--format" in args:
+        elif command == "image" and args[0] == "inspect" and len(args) == 3:
             stdout = self.herdr_layers
         elif command == "build":
             self.assertFalse(self.lock_held)

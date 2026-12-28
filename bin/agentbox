@@ -621,28 +621,29 @@ def build_herdr() -> int:
 
 
 def matching_herdr_image_id() -> str | None:
+    # Avoid Go-template indexing of optional Labels and tabular formatters.
     result = subprocess.run(
-        ["docker", "image", "inspect", "--format",
-         '{{.Id}}\t{{json .RootFS.Layers}}\t{{json (index .Config.Labels "io.agentbox.herdr-revision")}}',
-         image(), herdr_image()],
+        ["docker", "image", "inspect", image(), herdr_image()],
         capture_output=True, text=True, check=False,
     )
     if result.returncode:
         return None
     try:
-        (_, base_json, _), (derived_id, derived_json, revision_json) = (
-            line.split("\t", 2) for line in result.stdout.splitlines()
-        )
-        base, derived = json.loads(base_json), json.loads(derived_json)
-        revision = json.loads(revision_json)
-    except ValueError:
+        base_image, derived_image = json.loads(result.stdout)
+        derived_id = derived_image["Id"]
+        base = base_image["RootFS"]["Layers"]
+        derived = derived_image["RootFS"]["Layers"]
+        labels = derived_image["Config"].get("Labels") or {}
+    except (ValueError, KeyError, TypeError, AttributeError):
         return None
-    if (re.fullmatch(r"sha256:[0-9a-f]{64}", derived_id)
+    if (isinstance(derived_id, str)
+            and re.fullmatch(r"sha256:[0-9a-f]{64}", derived_id)
             and isinstance(base, list) and base
             and isinstance(derived, list) and derived[:len(base)] == base
-            and revision == herdr_revision()):
+            and isinstance(labels, dict) and labels.get(HERDR_REVISION) == herdr_revision()):
         return derived_id
     return None
+
 
 def find_herdr(name: str, owner: str) -> tuple[str | None, str | None]:
     ids = docker_output("ps", "--all", "--quiet", "--no-trunc", "--filter", f"name=^/{name}$")
