@@ -3,6 +3,8 @@ set -eu
 # Keep Herdr's layout and local socket inside this container, not the
 # reusable Codex HOME. Running the server in the foreground ties container
 # lifetime to the server rather than to any terminal client.
+# Keep agents and command panes on the regular POSIX-compatible shell.
+export SHELL=/bin/bash
 export XDG_CONFIG_HOME=/tmp/agentbox-herdr/config
 export XDG_STATE_HOME=/tmp/agentbox-herdr/state
 export XDG_RUNTIME_DIR=/tmp/agentbox-herdr/run
@@ -10,7 +12,7 @@ umask 077
 mkdir -p "$XDG_CONFIG_HOME" "$XDG_STATE_HOME" "$XDG_RUNTIME_DIR"
 if [ "${1:-}" = server ]; then
     mkdir -p "$XDG_CONFIG_HOME/herdr"
-    printf 'onboarding = false\n\n[update]\nversion_check = false\nmanifest_check = false\n' > "$XDG_CONFIG_HOME/herdr/config.toml"
+    printf 'onboarding = false\n\n[terminal]\ndefault_shell = "/usr/bin/zsh"\nshell_mode = "non_login"\n\n[update]\nversion_check = false\nmanifest_check = false\n' > "$XDG_CONFIG_HOME/herdr/config.toml"
     exec herdr server
 fi
 # Do not race the foreground server by trying to autostart a second one.

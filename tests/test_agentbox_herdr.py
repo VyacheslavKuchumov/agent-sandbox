@@ -13,7 +13,11 @@ ROOT = Path(__file__).resolve().parents[1]
 CID = "a" * 64
 BASE_ID = "sha256:" + "b" * 64
 HERDR_ID = "sha256:" + "c" * 64
-MATCHING = f'{BASE_ID} ["base"]\n{HERDR_ID} ["base", "herdr"]'
+REVISION = runpy.run_path(str(ROOT / "bin/agentbox"))["herdr_revision"]()
+MATCHING = f'{BASE_ID}\t["base"]\t""\n{HERDR_ID}\t["base", "herdr"]\t"{REVISION}"'
+OLD_LAYOUT = f'{BASE_ID}\t["base"]\t""\n{HERDR_ID}\t["base", "herdr"]\t""'
+OLD_BASE = f'{BASE_ID}\t["new"]\t""\n{HERDR_ID}\t["old", "herdr"]\t"{REVISION}"'
+
 
 
 class Terminal(io.StringIO):
@@ -104,7 +108,7 @@ class HerdrTests(unittest.TestCase):
         self.assertEqual(attaches, [[CID, "agentbox-herdr-attach"]] * 2)
 
     def test_stale_or_missing_image_builds_once_without_holding_lock(self):
-        for initial in (f'{BASE_ID} ["new"]\n{HERDR_ID} ["old", "herdr"]', ""):
+        for initial in (OLD_BASE, OLD_LAYOUT, MATCHING.replace(REVISION, "old"), ""):
             with self.subTest(initial=initial):
                 self.live = False
                 self.commands.clear()
@@ -113,6 +117,8 @@ class HerdrTests(unittest.TestCase):
                 self.herdr_layers = ""  # An existing container still reattaches.
                 self.assertEqual(self.herdr(self.config, "open"), 0)
                 self.assertEqual(sum(cmd == "build" for cmd, _ in self.commands), 1)
+                build, = [args for cmd, args in self.commands if cmd == "build"]
+                self.assertIn("io.agentbox.herdr-revision=" + REVISION, build)
                 self.assertEqual(sum(cmd == "create" for cmd, _ in self.commands), 1)
                 self.assertEqual(sum(cmd == "exec" for cmd, _ in self.commands), 2)
 
