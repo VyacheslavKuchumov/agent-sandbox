@@ -1,0 +1,36 @@
+# Interactive Herdr defaults; not sourced by noninteractive agent commands.
+[[ -o interactive ]] || return
+# Keep subprocess shell selection Bash-compatible even if a PTY layer sets SHELL.
+export SHELL=/bin/bash
+
+# The container's HOME is already private and optionally persisted per profile.
+HISTFILE="$HOME/.zsh_history"
+HISTSIZE=10000
+SAVEHIST=10000
+setopt SHARE_HISTORY HIST_IGNORE_ALL_DUPS HIST_IGNORE_SPACE
+bindkey -e
+bindkey '^R' history-incremental-search-backward
+# Support both application and normal cursor sequences in terminal panes.
+bindkey '^[[C' forward-char
+bindkey '^[OC' forward-char
+bindkey '^[[F' end-of-line
+bindkey '^[OF' end-of-line
+
+# No runtime downloads; ignore insecure completion directories.
+autoload -Uz compinit add-zsh-hook
+compinit -i -D
+zstyle ':completion:*' menu select
+bindkey '^I' expand-or-complete
+
+# Only read the current branch; avoid a costly working-tree status on WSL mounts.
+_agentbox_prompt() {
+    psvar[1]="$(git symbolic-ref --quiet --short HEAD 2>/dev/null)" || psvar[1]=''
+}
+add-zsh-hook precmd _agentbox_prompt
+PROMPT='%F{cyan}%~%f%(1V. %F{magenta}(%1v)%f.) %(?.%F{green}.%F{red})%#%f '
+
+ZSH_AUTOSUGGEST_STRATEGY=(history)
+ZSH_AUTOSUGGEST_HIGHLIGHT_STYLE='fg=8'
+source /usr/share/zsh-autosuggestions/zsh-autosuggestions.zsh
+# Load syntax highlighting last, after completion and ZLE widgets.
+source /usr/share/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh

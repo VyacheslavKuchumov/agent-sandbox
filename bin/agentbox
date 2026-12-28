@@ -34,6 +34,7 @@ VPN_DRIVER_OPT = "com.docker.network.bridge.gateway_mode_ipv4"
 VPN_SESSION_LABEL = "io.agentbox.vpn-session=1"
 HERDR_OWNER = "io.agentbox.herdr-profile"
 HERDR_POLICY = "io.agentbox.herdr-policy"
+HERDR_REVISION = "io.agentbox.herdr-revision"
 CONFIG_KEYS = {"network", "persist_home", "workdir", "mounts", "vless_file",
                "web", "allow_domains", "task_logs", "persist_skills"}
 JOURNAL_DIR = "/task-log"
@@ -597,6 +598,15 @@ def docker_output(*args: str) -> str:
     return result.stdout.strip()
 
 
+def herdr_revision() -> str:
+    """Invalidate the derived image after Herdr-specific source changes."""
+    digest = hashlib.sha256()
+    for name in ("Dockerfile.herdr", "herdr-attach", "herdr-codex", "herdr-zshrc"):
+        digest.update(name.encode() + b"\0")
+        digest.update((ROOT / "agentbox" / name).read_bytes() + b"\0")
+    return digest.hexdigest()
+
+
 def build_herdr() -> int:
     if subprocess.run(["docker", "image", "inspect", image()],
                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
@@ -604,31 +614,36 @@ def build_herdr() -> int:
     return subprocess.run(
         ["docker", "build", "--tag", herdr_image(),
          "--build-arg", f"AGENTBOX_BASE={image()}",
+         "--label", f"{HERDR_REVISION}={herdr_revision()}",
          "--file", str(ROOT / "agentbox/Dockerfile.herdr"), str(ROOT / "agentbox")],
         check=False,
     ).returncode
 
 
 def matching_herdr_image_id() -> str | None:
+    # Avoid Go-template indexing of optional Labels and tabular formatters.
     result = subprocess.run(
-        ["docker", "image", "inspect", "--format", "{{.Id}} {{json .RootFS.Layers}}",
-         image(), herdr_image()],
+        ["docker", "image", "inspect", image(), herdr_image()],
         capture_output=True, text=True, check=False,
     )
     if result.returncode:
         return None
     try:
-        (_, base_json), (derived_id, derived_json) = (
-            line.split(" ", 1) for line in result.stdout.splitlines()
-        )
-        base, derived = json.loads(base_json), json.loads(derived_json)
-    except ValueError:
+        base_image, derived_image = json.loads(result.stdout)
+        derived_id = derived_image["Id"]
+        base = base_image["RootFS"]["Layers"]
+        derived = derived_image["RootFS"]["Layers"]
+        labels = derived_image["Config"].get("Labels") or {}
+    except (ValueError, KeyError, TypeError, AttributeError):
         return None
-    if (re.fullmatch(r"sha256:[0-9a-f]{64}", derived_id)
+    if (isinstance(derived_id, str)
+            and re.fullmatch(r"sha256:[0-9a-f]{64}", derived_id)
             and isinstance(base, list) and base
-            and isinstance(derived, list) and derived[:len(base)] == base):
+            and isinstance(derived, list) and derived[:len(base)] == base
+            and isinstance(labels, dict) and labels.get(HERDR_REVISION) == herdr_revision()):
         return derived_id
     return None
+
 
 def find_herdr(name: str, owner: str) -> tuple[str | None, str | None]:
     ids = docker_output("ps", "--all", "--quiet", "--no-trunc", "--filter", f"name=^/{name}$")
@@ -662,7 +677,7 @@ def herdr_session(config: Path, action: str) -> int:
             existing, _ = find_herdr(name, owner)
         if not existing and matching_herdr_image_id() is None:
             # Never hold the gateway lock during a possibly long image build.
-            print("Building Herdr for the current CLI image…", flush=True)
+            print("Building current Herdr image…", flush=True)
             build_failed = build_herdr()
     with vpn_lifecycle_lock():
         cid, current_policy = find_herdr(name, owner)

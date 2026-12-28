@@ -13,7 +13,18 @@ ROOT = Path(__file__).resolve().parents[1]
 CID = "a" * 64
 BASE_ID = "sha256:" + "b" * 64
 HERDR_ID = "sha256:" + "c" * 64
-MATCHING = f'{BASE_ID} ["base"]\n{HERDR_ID} ["base", "herdr"]'
+REVISION = runpy.run_path(str(ROOT / "bin/agentbox"))["herdr_revision"]()
+def inspected(base_layers, herdr_layers, revision):
+    return json.dumps([
+        {"Id": BASE_ID, "RootFS": {"Layers": base_layers}, "Config": {"Labels": None}},
+        {"Id": HERDR_ID, "RootFS": {"Layers": herdr_layers},
+         "Config": {"Labels": {"io.agentbox.herdr-revision": revision} if revision else None}},
+    ])
+
+
+MATCHING = inspected(["base"], ["base", "herdr"], REVISION)
+OLD_LAYOUT = inspected(["base"], ["base", "herdr"], None)
+OLD_BASE = inspected(["new"], ["old", "herdr"], REVISION)
 
 
 class Terminal(io.StringIO):
@@ -65,7 +76,7 @@ class HerdrTests(unittest.TestCase):
         stdout = ""
         if command == "ps":
             stdout = CID if self.live else ""
-        elif command == "image" and "--format" in args:
+        elif command == "image" and args[0] == "inspect" and len(args) == 3:
             stdout = self.herdr_layers
         elif command == "build":
             self.assertFalse(self.lock_held)
@@ -104,7 +115,7 @@ class HerdrTests(unittest.TestCase):
         self.assertEqual(attaches, [[CID, "agentbox-herdr-attach"]] * 2)
 
     def test_stale_or_missing_image_builds_once_without_holding_lock(self):
-        for initial in (f'{BASE_ID} ["new"]\n{HERDR_ID} ["old", "herdr"]', ""):
+        for initial in (OLD_BASE, OLD_LAYOUT, MATCHING.replace(REVISION, "old"), ""):
             with self.subTest(initial=initial):
                 self.live = False
                 self.commands.clear()
@@ -113,6 +124,8 @@ class HerdrTests(unittest.TestCase):
                 self.herdr_layers = ""  # An existing container still reattaches.
                 self.assertEqual(self.herdr(self.config, "open"), 0)
                 self.assertEqual(sum(cmd == "build" for cmd, _ in self.commands), 1)
+                build, = [args for cmd, args in self.commands if cmd == "build"]
+                self.assertIn("io.agentbox.herdr-revision=" + REVISION, build)
                 self.assertEqual(sum(cmd == "create" for cmd, _ in self.commands), 1)
                 self.assertEqual(sum(cmd == "exec" for cmd, _ in self.commands), 2)
 

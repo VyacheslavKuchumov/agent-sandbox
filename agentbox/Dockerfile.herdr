@@ -3,6 +3,17 @@ FROM ${AGENTBOX_BASE}
 
 ARG TARGETARCH
 USER root
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      zsh zsh-autosuggestions zsh-syntax-highlighting \
+ && rm -rf /var/lib/apt/lists/*
+# System-wide interactive defaults also work with the mounted, possibly empty HOME.
+COPY --chmod=644 herdr-zshrc /etc/zsh/agentbox-herdr.zsh
+# Override the first-run wizard without writing anything into the mounted HOME.
+RUN zsh -n /etc/zsh/agentbox-herdr.zsh \
+ && printf '\nsource /etc/zsh/agentbox-herdr.zsh\n' >> /etc/zsh/zshrc \
+ && install -d -m 0755 /usr/share/zsh/scripts \
+ && printf ':\n' > /usr/share/zsh/scripts/newuser
 RUN set -eu; \
     case "$TARGETARCH" in \
       amd64) asset=x86_64; digest=14d9e8bc8b4a9e0118d77c32266f76d461f09b40342eb23752960bd89f59929d ;; \
